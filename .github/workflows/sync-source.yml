@@ -25,8 +25,8 @@ jobs:
             echo 'Bundle is not ready yet.'
             exit 0
           fi
-          cat .sync/part_* | base64 -d > /tmp/source.tar.xz
-          tar xJf /tmp/source.tar.xz -C .
+          cat .sync/part_* | base64 -d | xz -d > /tmp/source.patch
+          git apply --whitespace=nowarn /tmp/source.patch
           rm -rf .sync
           rm -f .github/workflows/sync-source.yml
           git config user.name 'Gemnava Source Sync'
