@@ -1,4 +1,4 @@
-/* Gemnava CRM — object list views and record detail views. */
+/* Gemnava CRM — object list views and layout-driven record detail views. */
 
 function listColumns(obj) {
   const fields = obj.fields || [];
@@ -31,6 +31,10 @@ function listView(route, data) {
   const columns = listColumns(obj);
   const canCreate = obj.permissions && obj.permissions.can_create;
   const searchValue = (state.list && state.list.search) || '';
+  const views = data.views || [];
+  const activeView = state.list && state.list.viewId;
+  const viewOptions = `<option value="">All records</option>` + views.map((view) =>
+    `<option value="${attr(view.id)}" ${activeView === view.id ? 'selected' : ''}>${esc(view.name)}${view.is_shared ? ' · shared' : ''}</option>`).join('');
   return `
     <div class="page-head">
       <div class="page-head-left">
@@ -41,6 +45,8 @@ function listView(route, data) {
         </div>
       </div>
       <div class="page-actions">
+        <button type="button" class="btn btn-secondary" data-action="export-csv" title="Export readable records to CSV">${icon('database')} Export</button>
+        <button type="button" class="btn btn-secondary" data-action="import-records" data-object="${attr(obj.api_name)}" title="Import CSV or JSON rows">${icon('plus')} Import</button>
         ${canCreate ? `<button type="button" class="btn btn-primary" data-action="new-record">${icon('plus')} New ${esc(obj.label.toLowerCase())}</button>` : ''}
       </div>
     </div>
@@ -50,7 +56,11 @@ function listView(route, data) {
           ${icon('search')}
           <input id="list-search" type="search" placeholder="Search ${attr(obj.plural_label.toLowerCase())}..." aria-label="Search ${attr(obj.plural_label)}" value="${attr(searchValue)}">
         </div>
-        <span class="toolbar-count" id="list-count"></span>
+        <div class="toolbar-right">
+          <select id="view-select" class="input input-sm" data-view-select aria-label="Saved view">${viewOptions}</select>
+          <button type="button" class="btn btn-secondary btn-sm" data-action="save-view">${icon('plus')} Save view</button>
+          <span class="toolbar-count" id="list-count"></span>
+        </div>
       </div>
       <div class="table-wrap">
         <table class="data-table">
@@ -114,13 +124,69 @@ function renderListRows() {
   holder.innerHTML = filtered.map((record) => listRowHtml(record, obj, columns)).join('');
 }
 
-function detailView(route, data) {
-  const obj = data.object;
-  const record = data.record;
-  const fields = obj.fields || [];
-  const access = record.access || {};
+async function loadSavedView(viewId) {
+  const list = state.list;
+  if (!list) return;
+  try {
+    const data = await api(`/api/objects/${encodeURIComponent(list.data.object.api_name)}${viewId ? `?view_id=${encodeURIComponent(viewId)}` : ''}`);
+    state.list = { api: list.api, data, search: (state.list && state.list.search) || '', viewId: viewId || null };
+    renderApp({ route: state.route, data });
+  } catch (err) {
+    showToast(err.message || 'Could not open the saved view.', 'error');
+  }
+}
 
-  const fieldsHtml = fields.length ? fields.map((field) => {
+function openSaveViewModal() {
+  const data = state.list && state.list.data;
+  if (!data) return;
+  const obj = data.object;
+  const fields = (obj.fields || []).filter((field) => field.type !== 'textarea');
+  openModal({
+    type: 'view', size: 'md', title: 'Save list view', subtitle: obj.plural_label,
+    body: `<form id="view-form" data-form="view" autocomplete="off">
+      <div id="view-form-error" class="form-error" hidden></div>
+      <div class="form-grid">
+        <div class="form-field span-2"><label class="form-label" for="view_name">View name</label>
+          <input class="input" id="view_name" name="name" required placeholder="e.g. My open quotes"></div>
+        <div class="form-field"><label class="form-label" for="view_sort">Sort by</label>
+          <select class="input" id="view_sort" name="sort_by">${fields.map((field) => `<option value="${attr(field.api_name)}">${esc(field.label)}</option>`).join('')}</select></div>
+        <div class="form-field"><label class="form-label" for="view_dir">Direction</label>
+          <select class="input" id="view_dir" name="sort_dir"><option value="asc">Ascending</option><option value="desc">Descending</option></select></div>
+        <div class="form-field span-2"><span class="form-label">Columns</span>
+          <div class="checkbox-grid">${fields.slice(0, 12).map((field) => `<label class="checkbox-field"><input type="checkbox" name="columns" value="${attr(field.api_name)}" ${['Name', 'Subject', 'Status', 'Industry'].includes(field.api_name) ? 'checked' : ''}><span>${esc(field.label)}</span></label>`).join('')}</div></div>
+        <div class="form-field span-2"><label class="checkbox-field"><input type="checkbox" name="shared"><span>Share with everyone in this business</span></label></div>
+      </div>
+      <div class="modal-footer"><button type="button" class="btn btn-secondary" data-action="close-modal">Cancel</button>
+      <button type="submit" class="btn btn-primary">Save view</button></div>
+    </form>`,
+  });
+}
+
+async function handleViewSubmit(form) {
+  const data = state.list && state.list.data;
+  if (!data) return;
+  const errorEl = document.getElementById('view-form-error');
+  const body = {
+    name: form.elements.namedItem('name').value,
+    columns: Array.from(form.querySelectorAll('[name="columns"]:checked')).map((cb) => cb.value),
+    sort_by: form.elements.namedItem('sort_by').value,
+    sort_dir: form.elements.namedItem('sort_dir').value,
+    shared: form.elements.namedItem('shared').checked,
+    filters: [],
+  };
+  try {
+    await api(`/api/objects/${encodeURIComponent(data.object.api_name)}/views`, { method: 'POST', body });
+    closeModal();
+    state.pendingToast = { message: 'View saved.' };
+    await route();
+  } catch (err) {
+    if (errorEl) { errorEl.textContent = err.message || 'Could not save the view.'; errorEl.hidden = false; }
+  }
+}
+
+function layoutSectionsHtml(obj, layout, record) {
+  const fieldMap = Object.fromEntries((obj.fields || []).map((field) => [field.api_name, field]));
+  const fieldHtml = (field) => {
     const value = record.values[field.api_name];
     const display = record.display ? record.display[field.api_name] : '';
     const empty = isValueEmpty(field, value);
@@ -128,7 +194,71 @@ function detailView(route, data) {
       <span class="field-label">${esc(field.label)}</span>
       <div class="field-value ${empty ? 'is-empty' : ''}">${empty ? '—' : formatValue(field, value, display)}</div>
     </div>`;
-  }).join('') : '<div class="empty-inline">No fields are visible to your profile.</div>';
+  };
+  const sections = (layout && layout.sections) || [];
+  const rendered = [];
+  const seen = new Set();
+  sections.forEach((section) => {
+    const items = (section.fields || []).map((api) => fieldMap[api]).filter(Boolean);
+    items.forEach((field) => seen.add(field.api_name));
+    if (!items.length) return;
+    rendered.push(`<div class="layout-section">
+      <h3 class="layout-section-title">${esc(section.label || 'Information')}</h3>
+      <div class="field-grid cols-${Number(section.columns) === 1 ? 1 : 2}">${items.map(fieldHtml).join('')}</div>
+    </div>`);
+  });
+  const leftovers = (obj.fields || []).filter((field) => !seen.has(field.api_name));
+  if (leftovers.length) {
+    rendered.push(`<div class="layout-section">
+      <h3 class="layout-section-title">More fields</h3>
+      <div class="field-grid cols-2">${leftovers.map(fieldHtml).join('')}</div>
+    </div>`);
+  }
+  return rendered.join('') || '<div class="empty-inline">No fields are visible to your profile.</div>';
+}
+
+function relatedListsHtml(related) {
+  const lists = (related && related.related_lists) || [];
+  if (!lists.length) return '';
+  const cards = lists.map((list) => {
+    const rows = (list.records || []).slice(0, 5).map((rec) => `<tr>
+      <td><a class="record-link" href="#/r/${encodeURIComponent(rec.id)}">${esc(rec.title || rec.id)}</a></td>
+      <td class="muted">${esc(rec.owner ? rec.owner.name : '')}</td>
+      <td class="muted">${esc(rec.updated_at ? formatDateTime(rec.updated_at) : '')}</td>
+    </tr>`).join('');
+    return `<div class="related-card">
+      <div class="related-head"><h3>${esc(list.label)}</h3><span class="muted">${(list.records || []).length} record${(list.records || []).length === 1 ? '' : 's'}</span></div>
+      ${rows ? `<div class="table-wrap"><table class="data-table compact"><thead><tr><th>Name</th><th>Owner</th><th>Updated</th></tr></thead><tbody>${rows}</tbody></table></div>`
+        : '<p class="muted related-empty">No related records you can read.</p>'}
+    </div>`;
+  }).join('');
+  return `<section class="card detail-related"><div class="card-head"><div><h2 class="card-title">Related lists</h2>
+    <p class="card-sub">Links follow lookups. Records you cannot read are hidden.</p></div></div>${cards}</section>`;
+}
+
+function historyHtml(history) {
+  const rows = (history || []).map((entry) => {
+    const field = entry.field_label || entry.field || entry.field_api || 'Field';
+    const oldValue = entry.old_value === null || entry.old_value === undefined || entry.old_value === '' ? '—' : entry.old_value;
+    const newValue = entry.new_value === null || entry.new_value === undefined || entry.new_value === '' ? '—' : entry.new_value;
+    const when = entry.changed_at || entry.created_at;
+    return `<tr><td>${esc(when ? formatDateTime(when) : '')}</td><td>${esc(field)}</td><td>${esc(String(oldValue))}</td><td>${esc(String(newValue))}</td><td>${esc(entry.changed_by_name || entry.actor_name || '')}</td></tr>`;
+  }).join('');
+  if (!rows) return '<p class="muted">No field changes recorded yet.</p>';
+  return `<div class="table-wrap"><table class="data-table compact"><thead><tr><th>When</th><th>Field</th><th>Old value</th><th>New value</th><th>By</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+}
+
+function detailView(route, data) {
+  const obj = data.object;
+  const record = data.record;
+  const access = record.access || {};
+  const layout = data.layout || null;
+  const actions = data.actions || [];
+  const related = state.detail && state.detail.related;
+  const system = record.system || {};
+
+  const actionButtons = actions.map((action) =>
+    `<button type="button" class="btn btn-secondary" data-action="record-action" data-key="${attr(action.key)}">${esc(action.label)}</button>`).join('');
 
   const shares = data.shares || [];
   const candidates = data.share_candidates || [];
@@ -171,11 +301,13 @@ function detailView(route, data) {
           <div class="detail-meta">
             <span>${esc(obj.label)}</span>
             <code>${esc(record.id)}</code>
+            ${layout ? `<span class="pill pill-gray">${esc(layout.name)} layout</span>` : ''}
             ${!access.can_edit ? `<span class="readonly-tag">${icon('lock')} Read only</span>` : ''}
           </div>
         </div>
       </div>
       <div class="page-actions">
+        ${actionButtons}
         ${access.can_edit ? `<button type="button" class="btn btn-secondary" data-action="edit-record">${icon('edit')} Edit</button>` : ''}
         ${access.can_delete ? `<button type="button" class="btn btn-danger-outline" data-action="delete-record">${icon('trash')} Delete</button>` : ''}
       </div>
@@ -183,7 +315,7 @@ function detailView(route, data) {
 
     <div class="detail-grid">
       <section class="card detail-main">
-        <div class="field-grid">${fieldsHtml}</div>
+        ${layoutSectionsHtml(obj, layout, record)}
       </section>
 
       <aside class="detail-side">
@@ -191,9 +323,10 @@ function detailView(route, data) {
           <h3 class="side-title">${icon('layers')} Record info</h3>
           <div class="info-list">
             <div class="info-row"><span class="info-label">Owner</span><span class="info-value owner-cell">${avatar(record.owner.name, 'avatar-sm')} ${esc(record.owner.name)}</span></div>
-            <div class="info-row"><span class="info-label">Created</span><span class="info-value">${esc(formatDateTime(record.created_at))}</span></div>
-            <div class="info-row"><span class="info-label">Last modified</span><span class="info-value">${esc(formatDateTime(record.updated_at))}</span></div>
-            <div class="info-row"><span class="info-label">Record ID</span><span class="info-value"><span class="mono">${esc(record.id)}</span></span></div>
+            <div class="info-row"><span class="info-label">Created</span><span class="info-value">${esc(formatDateTime(system.CreatedDate || record.created_at))}${system.CreatedByName ? ` by ${esc(system.CreatedByName)}` : ''}</span></div>
+            <div class="info-row"><span class="info-label">Last modified</span><span class="info-value">${esc(formatDateTime(system.LastModifiedDate || record.updated_at))}${system.LastModifiedByName ? ` by ${esc(system.LastModifiedByName)}` : ''}</span></div>
+            <div class="info-row"><span class="info-label">Record ID</span><span class="info-value"><span class="mono">${esc(system.Id || record.id)}</span></span></div>
+            ${system.Version ? `<div class="info-row"><span class="info-label">Version</span><span class="info-value">${esc(String(system.Version))}</span></div>` : ''}
           </div>
         </section>
 
@@ -205,5 +338,13 @@ function detailView(route, data) {
           <p class="share-note" style="margin-top:10px">Manual shares add access on top of the org-wide default and role hierarchy. Shared users still need object and field permissions.</p>
         </section>` : ''}
       </aside>
-    </div>`;
+    </div>
+
+    ${relatedListsHtml(related)}
+
+    <section class="card detail-history">
+      <div class="card-head"><div><h2 class="card-title">Field history</h2>
+        <p class="card-sub">Changes to fields you can read.</p></div></div>
+      ${historyHtml(data.history)}
+    </section>`;
 }

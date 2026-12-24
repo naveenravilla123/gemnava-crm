@@ -14,7 +14,8 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from crm.api import COOKIE_NAME, CrmApi
 from crm.database import db_connect, init_db
 from crm.errors import ApiError
-from crm.seed import seed_database
+from crm.migrations import run_migrations
+from crm.seed import seed_database, upgrade_existing_tenants
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 WEB_DIR = os.path.join(ROOT, "web")
@@ -32,11 +33,15 @@ STATIC_TYPES = {
 
 
 def prepare_database(db_path):
-    """Create the schema and seed demo data when the database is empty."""
+    """Create or upgrade the schema, then seed demo data when the database is empty."""
     init_db(db_path)
     conn = db_connect(db_path)
     try:
-        return seed_database(conn)
+        run_migrations(conn)
+        seeded = seed_database(conn)
+        if not seeded:
+            upgrade_existing_tenants(conn)
+        return seeded
     finally:
         conn.close()
 
@@ -80,6 +85,7 @@ def make_handler(api):
                 self.wfile.write(body)
 
         def _read_body(self):
+            self._raw_body = b""
             raw_len = self.headers.get("Content-Length")
             if not raw_len:
                 return None
@@ -90,6 +96,7 @@ def make_handler(api):
             if length > MAX_BODY:
                 raise ApiError(413, "Request body is too large.")
             raw = self.rfile.read(length) if length > 0 else b""
+            self._raw_body = raw
             if not raw:
                 return None
             try:
@@ -99,14 +106,18 @@ def make_handler(api):
 
         def _handle_api(self, method):
             parsed = urlsplit(self.path)
+            self._raw_body = b""
             try:
                 body = self._read_body() if method in ("POST", "PUT", "PATCH", "DELETE") else None
+                headers = {key.lower(): value for key, value in self.headers.items()}
                 status, payload, cookie = api.handle(
                     method,
                     unquote(parsed.path),
                     parse_qs(parsed.query),
                     body,
                     self._cookie_token(),
+                    raw_body=self._raw_body,
+                    headers=headers,
                 )
             except ApiError as exc:
                 status, payload, cookie = exc.status, exc.to_dict(), None
@@ -201,6 +212,21 @@ def main():
     port = server.server_address[1]
     print(f"Gemnava CRM is running at http://localhost:{port}", flush=True)
     print(f"Database: {os.path.abspath(args.db)}", flush=True)
+    if os.environ.get("GEMNAVA_WORKER", "0") == "1":
+        import threading
+        import time as _time
+        from worker import run_once
+
+        def _loop():
+            while True:
+                try:
+                    run_once(args.db)
+                except Exception as exc:  # keep the web server alive
+                    print(f"worker error: {exc}", file=sys.stderr, flush=True)
+                _time.sleep(5)
+
+        threading.Thread(target=_loop, daemon=True).start()
+        print("In-process job worker enabled (GEMNAVA_WORKER=1).", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

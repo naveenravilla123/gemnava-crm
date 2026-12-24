@@ -1,10 +1,10 @@
 # Gemnava CRM
 
-A runnable starter for a Salesforce-style CRM for sales and service. Gemnava is metadata-driven: objects, fields, users, and access rules are stored as data. The UI renders itself from that metadata.
+A self-hostable, multi-tenant, metadata-driven CRM. One installation supports several client businesses. Each business configures its own branding, users, profiles, permission sets, objects, fields, layouts, rules, apps, and data. Sales, Service, Marketing, and custom apps share one platform.
 
-The project uses only the Python standard library. There is no build step and no package install.
+The project uses only the Python standard library and SQLite. There is no build step and no package install. The supplied prompt asked for Next.js, TypeScript, PostgreSQL, Prisma, and Better Auth. This environment has no PostgreSQL service and the repository has no Node app, so the delivered store is SQLite. Do not claim PostgreSQL persistence.
 
-For the full roadmap, architecture, and phased plan, read [PLAN.md](PLAN.md).
+Read [BASELINE.md](BASELINE.md) for the verified starting point and gaps, [docs/OPERATIONS.md](docs/OPERATIONS.md) for architecture, deployment, rollback, backups, handoff, and the permission matrix, and [PLAN.md](PLAN.md) for the roadmap.
 
 ## Run it
 
@@ -14,7 +14,18 @@ python3 server.py
 
 Open <http://localhost:3000>.
 
-Optional flags: `--port 3000 --host 0.0.0.0 --db data/gemnava.db`. The database is created and seeded on first start.
+Optional flags: `--port 3000 --host 0.0.0.0 --db data/gemnava.db`. The database is created, migrated, and seeded on first start. `GEMNAVA_SEED_DEMO=0` skips the Harbor demo business. Run the worker with `python3 worker.py --once`, or set `GEMNAVA_WORKER=1` to start an in-process worker thread.
+
+Tests: `python3 -m unittest discover -s tests -v`.
+
+## Two demo businesses
+
+| Business | Slug | Apps | Users |
+| --- | --- | --- | --- |
+| Gemnava Inc. | `gemnava-inc` | Sales, Service | Jordan (admin), Alex, Maya, Daniel, Priya |
+| Harbor Facilities Co. | `harbor-facilities` | Marketing, Facilities Operations | Jordan (admin in both businesses), Noah (`noah@harbor.demo`) |
+
+Jordan can switch businesses with the **Business** selector in the sidebar. Business switching is separate from **App** switching and from the app launcher on Home.
 
 ## Demo users
 
@@ -27,10 +38,19 @@ Every demo user has the password `gemnava`.
 | Maya Chen | Sales Representative | Sales User | Sales Operations | Owns Northwind and Summit; can open the Project custom object through her permission set |
 | Daniel Ortiz | Sales Representative | Sales User | — | Sees Northwind Traders through a manual share; cannot open Projects |
 | Priya Nair | Service Agent | Service Agent | Service Team Lead | Sees all cases through View All; Annual Revenue is hidden by field-level security |
+| Noah Williams | Marketing Manager | Marketing User (Harbor) | Marketing Manager | Owns Harbor marketing records and the Facilities Operations work orders |
 
 ## What works
 
-- **Objects and fields.** Standard objects Account, Contact, Opportunity, and Case. A custom object Project__c and a custom field Tier__c on Account. Create new custom objects and add custom fields (including picklist and lookup fields) in Setup → Object Manager.
+- **Tenants.** Provision a business with name, slug, branding, timezone, locale, currency, installed apps, and first admin. Provisioning is transactional, resumable with an idempotency key, and audited. Users can belong to several businesses. Business data, users, jobs, imports, exports, packages, and audit logs are scoped by business. Platform admin is separate from tenant admin.
+- **Apps.** Create, edit, clone, publish, and archive apps with tabs, landing page, icon, color, and visibility grants. A permission-aware app launcher and sidebar show tabs that are open to the user.
+- **Objects and fields.** Standard objects for Sales, Service, Marketing, and custom objects (for example `Project__c` and Harbor `Work_Order__c`). Field types: text, long text, email, phone, URL, integer, decimal, currency, percent, date, datetime, checkbox, picklist, multi-select picklist, lookup, master-detail, one-to-one, formula, auto-number. System fields: Id, CreatedDate, CreatedById, LastModifiedDate, LastModifiedById, OwnerId, SystemModstamp, Version. Auto-number names and server-side formulas are read-only.
+- **Object Manager.** Details, fields, record types, page layouts and assignments, validation rules, automations, sharing rules, field history, archive and restore. A default layout is created with each object; a new field is added once to the default layout in the same transaction.
+- **Record pages.** Layout-driven detail and entry forms, related lists, field history, resolved system-field names, manual shares, owner transfer, saved personal/shared list views, search, and business actions (Convert lead, quote actions, ship quantity, case actions, segment preview, send now, campaign report, Customer 360).
+- **Customer 360.** Tabbed account page with Overview, Contacts, Sales, Service, and Marketing tabs, filtered by installed apps and record access.
+- **Data.** CSV/JSON import with mapped headers, typed validation, dry run, row-level results, and upsert by unique external key. Filtered CSV/JSON export with spreadsheet-safe cells. Per-object capabilities. Protected fields are skipped on import and forbidden on export.
+- **Templates.** Versioned metadata packages for apps, objects, fields, layouts, record types, list views, rules, and grants. Dry run, dependency and conflict report, ordered apply, and history. Records, users, and secrets are excluded.
+- **Business flows.** Lead conversion, quote approval and acceptance, one-time accepted-quote-to-order conversion with net pricing, partial shipments with serial assets and calendar warranty dates, case SLA using business hours, case comments/assignment/resolve/reopen, campaign membership, segment preview, consent and suppression, send jobs, signed webhook with replay protection, delivery events, campaign report, and a durable jobs worker. Local sends use a fake provider.
 - **Users.** Create users, assign one role, one profile, and any number of permission sets. Edit permission set assignments later.
 - **Profiles and permission sets.** Edit object permissions (Read, Create, Edit, Delete, View All, Modify All) and field-level security (Read, Edit) for every profile and permission set. System Administrator is full access and locked.
 - **Record access.** Org-wide defaults per object, ownership, role hierarchy, and manual shares with `read` or `edit` access. Owners and administrators can share a record from its detail page.
@@ -46,7 +66,7 @@ Every demo user has the password `gemnava`.
 5. On a private object, a manager gets read-only access to records owned by roles below them. Editing team records requires a public read/write default, a share, or Modify All.
 6. New custom objects and custom fields are visible to System Administrators immediately. Grant other profiles or permission sets access in Security & Permissions.
 
-`PLAN.md` lists the intentional simplifications, including single-org scope, simplified sharing rules, and demo-only local login.
+`BASELINE.md` and `docs/OPERATIONS.md` list the remaining gaps, including SQLite instead of PostgreSQL, no real email/SMS/WhatsApp provider, no SSO or password reset, and no file store.
 
 ## Quick walkthrough
 

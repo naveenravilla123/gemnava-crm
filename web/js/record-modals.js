@@ -61,7 +61,13 @@ function recordInputHtml(field, value, lookupOptions) {
       <option value="">${field.required ? 'Select an option' : '— None —'}</option>${options}
     </select>`;
   }
-  if (field.type === 'lookup') {
+  if (field.type === 'multipicklist') {
+    const selected = Array.isArray(raw) ? raw : String(raw || '').split(';').filter(Boolean);
+    const options = (field.picklist_values || []).map((option) =>
+      `<option value="${attr(option)}" ${selected.includes(option) ? 'selected' : ''}>${esc(option)}</option>`).join('');
+    return `<select class="input" id="${id}" name="${name}" multiple size="4" ${req}>${options}</select>`;
+  }
+  if (LOOKUP_TYPES.includes(field.type)) {
     const options = (lookupOptions && lookupOptions[field.reference_to]) || [];
     const missing = raw && !options.some((option) => option.id === raw)
       ? `<option value="${attr(raw)}" selected>Current record</option>` : '';
@@ -70,12 +76,17 @@ function recordInputHtml(field, value, lookupOptions) {
       ${options.map((option) => `<option value="${attr(option.id)}" ${raw === option.id ? 'selected' : ''}>${esc(option.label)}</option>`).join('')}
     </select>`;
   }
-  if (field.type === 'number' || field.type === 'currency' || field.type === 'percent') {
+  if (field.type === 'number' || field.type === 'integer' || field.type === 'decimal' || field.type === 'currency' || field.type === 'percent') {
     const limits = field.type === 'percent' ? 'min="0" max="100"' : '';
-    return `<input class="input" id="${id}" type="number" step="any" name="${name}" value="${attr(raw)}" ${limits} ${req} placeholder="0">`;
+    const step = field.type === 'integer' ? '1' : 'any';
+    return `<input class="input" id="${id}" type="number" step="${step}" name="${name}" value="${attr(raw)}" ${limits} ${req} placeholder="0">`;
   }
   if (field.type === 'date') {
     return `<input class="input" id="${id}" type="date" name="${name}" value="${attr(raw)}" ${req}>`;
+  }
+  if (field.type === 'datetime') {
+    const value = raw ? String(raw).slice(0, 16) : '';
+    return `<input class="input" id="${id}" type="datetime-local" name="${name}" value="${attr(value)}" ${req}>`;
   }
   if (field.type === 'email') {
     return `<input class="input" id="${id}" type="email" name="${name}" value="${attr(raw)}" ${req} placeholder="name@example.com">`;
@@ -90,7 +101,7 @@ function recordInputHtml(field, value, lookupOptions) {
 }
 
 function recordFormFieldHtml(field, value, lookupOptions) {
-  const wide = field.type === 'textarea' ? 'span-2' : '';
+  const wide = (field.type === 'textarea' || field.type === 'multipicklist') ? 'span-2' : '';
   if (field.type === 'checkbox') {
     return `<div class="form-field ${wide}">${recordInputHtml(field, value, lookupOptions)}</div>`;
   }
@@ -101,9 +112,22 @@ function recordFormFieldHtml(field, value, lookupOptions) {
   </div>`;
 }
 
+function layoutOrderedFields(obj, layout, predicate) {
+  const fields = obj.fields || [];
+  const map = Object.fromEntries(fields.map((field) => [field.api_name, field]));
+  const order = [];
+  const seen = new Set();
+  ((layout && layout.sections) || []).forEach((section) => (section.fields || []).forEach((apiName) => {
+    if (map[apiName] && !seen.has(apiName)) { seen.add(apiName); order.push(map[apiName]); }
+  }));
+  fields.forEach((field) => { if (!seen.has(field.api_name) && !order.some((item) => item.api_name === field.api_name)) order.push(field); });
+  return order.filter(predicate);
+}
+
 function openRecordModal(mode, obj, record, lookupOptions) {
   const isCreate = mode === 'create';
-  const editable = (obj.fields || []).filter((field) => field.can_edit);
+  const layoutSource = isCreate ? (state.list && state.list.data) : (state.detail && state.detail.data);
+  const editable = layoutOrderedFields(obj, layoutSource && layoutSource.layout, (field) => field.can_edit);
   const blocking = isCreate ? (obj.fields || []).filter((field) => field.required && !field.can_edit) : [];
   const title = isCreate ? `New ${obj.label.toLowerCase()}` : `Edit ${obj.label.toLowerCase()}`;
   const subtitle = isCreate ? 'Fields marked with * are required. You will own the new record.' : (record ? record.title : '');
@@ -150,7 +174,9 @@ async function handleRecordSubmit(form) {
   (obj.fields || []).filter((field) => field.can_edit).forEach((field) => {
     const el = form.elements.namedItem(field.api_name);
     if (!el) return;
-    payload[field.api_name] = field.type === 'checkbox' ? el.checked : el.value;
+    if (field.type === 'checkbox') payload[field.api_name] = el.checked;
+    else if (field.type === 'multipicklist') payload[field.api_name] = Array.from(el.selectedOptions || []).map((option) => option.value);
+    else payload[field.api_name] = el.value;
   });
 
   if (errorEl) { errorEl.hidden = true; errorEl.textContent = ''; }

@@ -1,11 +1,17 @@
-"""Salesforce-style authorization for Gemnava CRM.
+"""Salesforce-style authorization for GemNava CRM.
 
-The model has four layers:
-1. Object permissions: create, read, edit, delete, view all, modify all.
-2. Field permissions (field-level security): read and edit for each field.
-3. Record access: owner, org-wide default, manual share, role hierarchy.
-4. Permission sets: additive grants on top of the user's profile.
+The model has five layers:
+1. Tenant membership: each user has one profile, one role, and any number of
+   permission sets per tenant. The session holds the active tenant.
+2. Object permissions: create, read, edit, delete, view all, modify all.
+3. Field permissions (field-level security): read and edit for each field.
+4. Record access: owner, org-wide default, manual share, sharing rules, hierarchy.
+5. Protected fields: formula, auto-number, and read-only fields never edit.
 """
+
+import json
+
+from . import formulas
 
 SUBJECT_PROFILE = "profile"
 SUBJECT_PERMISSION_SET = "permission_set"
@@ -21,25 +27,66 @@ PERM_KEYS = (
 )
 
 
-def load_user(conn, user_id):
-    """Return a user row enriched with profile and role names."""
-    return conn.execute(
-        """
-        SELECT u.*, p.name AS profile_name, p.is_admin AS profile_is_admin,
-               r.name AS role_name
-        FROM users u
-        JOIN profiles p ON p.id = u.profile_id
-        LEFT JOIN roles r ON r.id = u.role_id
-        WHERE u.id = ?
-        """,
+def load_user(conn, user_id, org_id=None):
+    """Return a user view for one tenant membership, or None.
+
+    The returned mapping keeps the fields used across the app (org_id,
+    profile_id, role_id, name, active) and adds membership_id.
+    """
+    user = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+    if not user:
+        return None
+    memberships = conn.execute(
+        """SELECT m.*, p.name AS profile_name, p.is_admin AS profile_is_admin, r.name AS role_name
+           FROM tenant_memberships m
+           JOIN profiles p ON p.id = m.profile_id
+           LEFT JOIN roles r ON r.id = m.role_id
+           WHERE m.user_id = ? ORDER BY m.created_at, m.id""",
         (user_id,),
-    ).fetchone()
+    ).fetchall()
+    if not memberships:
+        return None
+    active = [m for m in memberships if m["active"]]
+    chosen = None
+    if org_id:
+        chosen = next((m for m in active if m["org_id"] == org_id), None)
+        if not chosen:
+            return None
+    else:
+        chosen = next((m for m in active if m["org_id"] == user["org_id"]), None)
+        if not chosen and active:
+            chosen = active[0]
+    if not chosen:
+        return None
+    return {
+        "id": user["id"],
+        "name": user["name"],
+        "email": user["email"],
+        "title": user["title"] if "title" in user.keys() else "",
+        "active": user["active"],
+        "is_platform_admin": bool(user["is_platform_admin"]) if "is_platform_admin" in user.keys() else False,
+        "home_org_id": user["org_id"],
+        "org_id": chosen["org_id"],
+        "membership_id": chosen["id"],
+        "membership_active": bool(chosen["active"]),
+        "profile_id": chosen["profile_id"],
+        "role_id": chosen["role_id"],
+        "profile_name": chosen["profile_name"],
+        "profile_is_admin": chosen["profile_is_admin"],
+        "role_name": chosen["role_name"] or "",
+        "memberships": [
+            {"org_id": m["org_id"], "membership_id": m["id"], "profile_id": m["profile_id"],
+             "role_id": m["role_id"], "profile_name": m["profile_name"], "role_name": m["role_name"] or "",
+             "active": bool(m["active"]), "profile_is_admin": bool(m["profile_is_admin"])}
+            for m in memberships
+        ],
+    }
 
 
-def assigned_permission_set_ids(conn, user_id):
+def assigned_permission_set_ids(conn, user):
     rows = conn.execute(
-        "SELECT permission_set_id FROM permission_set_assignments WHERE user_id = ?",
-        (user_id,),
+        "SELECT permission_set_id FROM membership_permission_sets WHERE membership_id = ?",
+        (user["membership_id"],),
     ).fetchall()
     return [row["permission_set_id"] for row in rows]
 
@@ -71,7 +118,7 @@ def full_object_grant():
 
 def _subjects_for_user(conn, user):
     subjects = [(SUBJECT_PROFILE, user["profile_id"])]
-    for permission_set_id in assigned_permission_set_ids(conn, user["id"]):
+    for permission_set_id in assigned_permission_set_ids(conn, user):
         subjects.append((SUBJECT_PERMISSION_SET, permission_set_id))
     return subjects
 
@@ -80,6 +127,8 @@ def effective_object_permission(conn, user, obj):
     """Union the base profile grant with all assigned permission sets."""
     if is_admin(user):
         return full_object_grant()
+    if obj["org_id"] != user["org_id"]:
+        return empty_object_grant()
 
     raw = empty_object_grant()
     for subject_type, subject_id in _subjects_for_user(conn, user):
@@ -98,6 +147,11 @@ def effective_object_permission(conn, user, obj):
     return normalize_object_grant(raw)
 
 
+def _field_is_protected(field):
+    readonly = bool(field["readonly"]) if "readonly" in field.keys() else False
+    return readonly or field["type"] in ("formula", "autonumber")
+
+
 def effective_field_permissions(conn, user, obj, fields, obj_perm=None):
     """Return {field_id: {can_read, can_edit}} after object and field checks."""
     obj_perm = obj_perm or effective_object_permission(conn, user, obj)
@@ -105,7 +159,8 @@ def effective_field_permissions(conn, user, obj, fields, obj_perm=None):
 
     if is_admin(user):
         for field in fields:
-            result[field["id"]] = {"can_read": True, "can_edit": True}
+            protected = _field_is_protected(field)
+            result[field["id"]] = {"can_read": True, "can_edit": not protected}
         return result
 
     raw = {field["id"]: {"can_read": False, "can_edit": False} for field in fields}
@@ -129,9 +184,10 @@ def effective_field_permissions(conn, user, obj, fields, obj_perm=None):
         field_id = field["id"]
         # Edit implies read. Both still require the matching object right.
         raw_read = raw[field_id]["can_read"] or raw[field_id]["can_edit"]
+        raw_edit = raw[field_id]["can_edit"] and not _field_is_protected(field)
         result[field_id] = {
             "can_read": bool(obj_perm["can_read"] and raw_read),
-            "can_edit": bool(obj_perm["can_edit"] and raw[field_id]["can_edit"]),
+            "can_edit": bool(obj_perm["can_edit"] and raw_edit),
         }
     return result
 
@@ -152,20 +208,62 @@ def role_ancestors(conn, role_id):
     return ancestors
 
 
+def _owner_role_id(conn, owner_id, org_id):
+    row = conn.execute(
+        "SELECT role_id FROM tenant_memberships WHERE user_id = ? AND org_id = ?", (owner_id, org_id)
+    ).fetchone()
+    return row["role_id"] if row else None
+
+
+def _sharing_rule_access(conn, user, obj, record):
+    """Evaluate active sharing rules. Return 'edit', 'read', or None."""
+    rules = conn.execute(
+        "SELECT * FROM sharing_rules WHERE object_id = ? AND org_id = ? AND active = 1", (obj["id"], obj["org_id"])
+    ).fetchall()
+    if not rules:
+        return None
+    try:
+        data = json.loads(record["data"] or "{}")
+    except ValueError:
+        data = {}
+    best = None
+    user_roles = {user["role_id"]} | role_ancestors(conn, user["role_id"]) if user["role_id"] else set()
+    for rule in rules:
+        target_ok = False
+        if rule["shared_to_user_id"]:
+            target_ok = rule["shared_to_user_id"] == user["id"]
+        elif rule["shared_to_role_id"]:
+            target_ok = rule["shared_to_role_id"] in user_roles
+        if not target_ok:
+            continue
+        matched = False
+        if rule["rule_type"] == "owner":
+            owner_role = _owner_role_id(conn, record["owner_id"], obj["org_id"])
+            matched = bool(rule["criteria"]) and owner_role == rule["criteria"]
+        else:
+            matched = formulas.evaluate_condition(rule["criteria"], data)
+        if matched:
+            if rule["access"] == "edit":
+                return "edit"
+            best = "read"
+    return best
+
+
 def record_access(conn, user, obj, record, obj_perm=None):
     """Return the current user's access to one record.
 
-    Simplified rules:
     - System Administrator, View All, and public org-wide defaults grant read.
     - Owners and explicit shares grant edit when the user has object Edit.
+    - Sharing rules (owner-based or criteria-based) grant read or edit.
     - Role hierarchy grants access to records owned by lower roles when enabled.
       For a private object, a manager gets read-only access through hierarchy.
-    - Delete needs object Delete plus owner, shared edit, Modify All, or edit
-      from a public read/write default (or hierarchy on that default).
+    - Delete needs object Delete plus the same record-level management right.
     """
     obj_perm = obj_perm or effective_object_permission(conn, user, obj)
     denied = {"can_read": False, "can_edit": False, "can_delete": False, "can_share": False}
     if not obj_perm["can_read"]:
+        return denied
+    if obj["org_id"] != user["org_id"]:
         return denied
 
     owner_id = record["owner_id"]
@@ -176,17 +274,18 @@ def record_access(conn, user, obj, record, obj_perm=None):
     ).fetchone()
     shared_access = share_row["access"] if share_row else None
     owd = obj["owd"]
+    rule_access = _sharing_rule_access(conn, user, obj, record)
 
     hierarchy = False
     if obj["grant_hierarchy"] and not is_owner:
-        owner = conn.execute("SELECT role_id FROM users WHERE id = ?", (owner_id,)).fetchone()
-        if owner and owner["role_id"] and user["role_id"]:
+        owner_role = _owner_role_id(conn, owner_id, obj["org_id"])
+        if owner_role and user["role_id"]:
             # A manager sees records owned by roles below their own role.
-            hierarchy = user["role_id"] in role_ancestors(conn, owner["role_id"])
+            hierarchy = user["role_id"] in role_ancestors(conn, owner_role)
 
     broad_read = bool(obj_perm["view_all"] or obj_perm["modify_all"])
     can_read = bool(
-        broad_read or owd in ("read", "edit") or is_owner or shared_access or hierarchy
+        broad_read or owd in ("read", "edit") or is_owner or shared_access or hierarchy or rule_access
     )
     if not can_read:
         return denied
@@ -196,6 +295,7 @@ def record_access(conn, user, obj, record, obj_perm=None):
         or owd == "edit"
         or is_owner
         or shared_access == "edit"
+        or rule_access == "edit"
         or (hierarchy and owd == "edit")
     )
     can_edit = bool(obj_perm["can_edit"] and manage)

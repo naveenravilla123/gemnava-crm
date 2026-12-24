@@ -8,13 +8,19 @@ const DEMO_ACCOUNTS = [
   { name: 'Maya Chen', email: 'maya@gemnava.demo', role: 'Sales Representative', profile: 'Sales User + Sales Operations' },
   { name: 'Daniel Ortiz', email: 'daniel@gemnava.demo', role: 'Sales Representative', profile: 'Sales User only' },
   { name: 'Priya Nair', email: 'priya@gemnava.demo', role: 'Service Agent', profile: 'Service Agent + Service Team Lead' },
+  { name: 'Noah Williams', email: 'noah@harbor.demo', role: 'Marketing Manager', profile: 'Harbor Facilities Co. · Marketing User' },
 ];
 
 const FIELD_TYPE_OPTIONS = [
   ['text', 'Text'], ['textarea', 'Text Area'], ['email', 'Email'], ['phone', 'Phone'], ['url', 'URL'],
-  ['number', 'Number'], ['currency', 'Currency'], ['percent', 'Percent'], ['date', 'Date'],
-  ['checkbox', 'Checkbox'], ['picklist', 'Picklist'], ['lookup', 'Lookup Relationship'],
+  ['integer', 'Number (integer)'], ['decimal', 'Number (decimal)'], ['currency', 'Currency'], ['percent', 'Percent'],
+  ['date', 'Date'], ['datetime', 'Date/Time'],
+  ['checkbox', 'Checkbox'], ['picklist', 'Picklist'], ['multipicklist', 'Multi-select Picklist'],
+  ['lookup', 'Lookup Relationship'], ['master_detail', 'Master-Detail Relationship'], ['one_to_one', 'One-to-One Relationship'],
+  ['formula', 'Formula'], ['autonumber', 'Auto Number'],
 ];
+const LOOKUP_TYPES = ['lookup', 'master_detail', 'one_to_one'];
+const READONLY_TYPES = ['formula', 'autonumber'];
 const FIELD_TYPE_LABELS = Object.fromEntries(FIELD_TYPE_OPTIONS);
 const OWD_LABELS = { private: 'Private', read: 'Public Read Only', edit: 'Public Read/Write' };
 
@@ -51,6 +57,11 @@ const state = {
   user: null,
   org: null,
   objects: [],
+  tenants: [],
+  apps: [],
+  activeApp: null,
+  appData: null,
+  c360: null,
   route: { name: 'home' },
   ui: { sidebarOpen: false },
   list: null,
@@ -69,6 +80,13 @@ function freshSetup() {
     usersData: null,
     meta: null,
     security: { overview: null, selected: null, detail: null, tab: 'objects', fieldObjectId: null },
+    appsData: null,
+    appsMeta: null,
+    dataData: null,
+    packagesData: null,
+    auditData: null,
+    jobsData: null,
+    mktData: null,
   };
 }
 
@@ -102,13 +120,22 @@ async function api(path, options = {}) {
   return data;
 }
 
+function applySessionData(data) {
+  state.user = data.user || null;
+  state.org = data.org || null;
+  state.tenants = data.tenants || [];
+  state.apps = data.apps || [];
+  let wanted = null;
+  try { wanted = localStorage.getItem(`gemnava_app_${state.org ? state.org.id : ''}`); } catch (err) { wanted = null; }
+  state.activeApp = (wanted && state.apps.some((app) => app.api_name === wanted)) ? wanted : null;
+}
+
 async function loadSession() {
   try {
     const res = await fetch('/api/me', { credentials: 'same-origin' });
     if (!res.ok) return false;
     const data = await res.json();
-    state.user = data.user;
-    state.org = data.org;
+    applySessionData(data);
     return true;
   } catch (err) {
     return false;
@@ -118,6 +145,18 @@ async function loadSession() {
 async function loadNavObjects() {
   const data = await api('/api/objects');
   state.objects = data.objects || [];
+}
+
+function activeAppObject() {
+  return (state.apps || []).find((app) => app.api_name === state.activeApp) || null;
+}
+
+function setActiveApp(apiName) {
+  state.activeApp = apiName || null;
+  try {
+    const key = `gemnava_app_${state.org ? state.org.id : ''}`;
+    if (apiName) localStorage.setItem(key, apiName); else localStorage.removeItem(key);
+  } catch (err) { /* storage can be blocked */ }
 }
 
 /* ---------- small helpers ---------- */
@@ -234,7 +273,7 @@ function isValueEmpty(field, value) {
 
 function formatValue(field, value, display) {
   const type = field ? field.type : 'text';
-  if (type === 'lookup') {
+  if (LOOKUP_TYPES.includes(type)) {
     if (!value) return '—';
     return `<a class="cell-link" href="#/r/${encodeURIComponent(value)}">${esc(display || 'View record')}</a>`;
   }
@@ -242,8 +281,13 @@ function formatValue(field, value, display) {
   if (value == null || value === '') return '—';
   if (type === 'currency') return esc(formatCurrency(value));
   if (type === 'percent') return `${esc(trimNum(value))}%`;
-  if (type === 'number') return esc(formatNumber(value));
+  if (type === 'number' || type === 'integer' || type === 'decimal') return esc(formatNumber(value));
   if (type === 'date') return esc(formatDateOnly(value));
+  if (type === 'datetime') return esc(formatDateTime(value));
+  if (type === 'multipicklist') {
+    const list = Array.isArray(value) ? value : String(value).split(';').filter(Boolean);
+    return list.length ? list.map((item) => `<span class="pill pill-gray">${esc(item)}</span>`).join(' ') : '—';
+  }
   if (type === 'email') return `<a class="cell-link" href="mailto:${attr(value)}">${esc(value)}</a>`;
   if (type === 'url') {
     const href = /^https?:\/\//i.test(String(value)) ? String(value) : `https://${value}`;

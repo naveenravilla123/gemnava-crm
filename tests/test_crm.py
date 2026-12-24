@@ -116,7 +116,8 @@ class CrmApiTestCase(unittest.TestCase):
         status, listing = admin.get("/api/objects")
         self.assertEqual(status, 200)
         by_name = {obj["api_name"]: obj for obj in listing["objects"]}
-        self.assertEqual(set(by_name), {"Account", "Contact", "Opportunity", "Case", "Project__c"})
+        self.assertTrue({"Account", "Contact", "Opportunity", "Case", "Project__c", "Lead", "Quote", "Order", "Asset"}.issubset(set(by_name)))
+        self.assertNotIn("Work_Order__c", by_name)  # another tenant's object is not visible
         self.assertEqual(by_name["Account"]["record_count"], 5)
         self.assertEqual(by_name["Contact"]["record_count"], 6)
         self.assertEqual(by_name["Opportunity"]["record_count"], 6)
@@ -400,7 +401,7 @@ class CrmApiTestCase(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("profile_admin", {profile["id"] for profile in security["profiles"]})
         subjects = {profile["id"] for profile in security["profiles"]} | {ps["id"] for ps in security["permission_sets"]}
-        self.assertEqual(subjects, {"profile_sales", "profile_service", "profile_readonly", "profile_admin", "ps_sales_ops", "ps_service_lead"})
+        self.assertTrue({"profile_sales", "profile_service", "profile_readonly", "profile_admin", "ps_sales_ops", "ps_service_lead"}.issubset(subjects))
 
         # The admin profile is locked.
         status, detail = admin.get("/api/setup/security/profile/profile_admin")
@@ -466,8 +467,8 @@ class CrmApiTestCase(unittest.TestCase):
         admin, _ = self.login("admin@gemnava.demo")
         status, meta = admin.get("/api/setup/meta")
         self.assertEqual(status, 200)
-        self.assertEqual({role["name"] for role in meta["roles"]}, {"CEO", "VP of Sales", "Sales Representative", "VP of Service", "Service Agent"})
-        self.assertEqual({profile["name"] for profile in meta["profiles"]}, {"Sales User", "Service Agent", "Read Only", "System Administrator"})
+        self.assertTrue({"CEO", "VP of Sales", "Sales Representative", "VP of Service", "Service Agent"}.issubset({role["name"] for role in meta["roles"]}))
+        self.assertTrue({"Sales User", "Service Agent", "Read Only", "System Administrator"}.issubset({profile["name"] for profile in meta["profiles"]}))
 
         payload = {
             "name": "Sam Rivera",

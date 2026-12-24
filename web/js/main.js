@@ -18,6 +18,12 @@ document.addEventListener('submit', async (event) => {
   else if (kind === 'field') await handleFieldSubmit(form);
   else if (kind === 'user') await handleUserSubmit(form);
   else if (kind === 'user-access') await handleUserAccessSubmit(form);
+  else if (kind === 'action') await handleActionSubmit(form, event.submitter);
+  else if (kind === 'app') await handleAppSubmit(form);
+  else if (kind === 'import') await handleImportSubmit(form, event.submitter);
+  else if (kind === 'view') await handleViewSubmit(form);
+  else if (kind === 'package-export') await handlePackageExport(form);
+  else if (kind === 'package-apply') await handlePackageApply(form, event.submitter);
 });
 
 document.addEventListener('click', async (event) => {
@@ -89,6 +95,38 @@ document.addEventListener('click', async (event) => {
     await saveObjectPermissions(target);
   } else if (action === 'save-field-perms') {
     await saveFieldPermissions(target);
+  } else if (action === 'record-action') {
+    await runRecordAction(target.dataset.key);
+  } else if (action === 'c360-tab') {
+    if (state.c360) { state.c360.tab = target.dataset.tab; rerenderC360(); }
+  } else if (action === 'export-csv') {
+    await exportRecordsCsv();
+  } else if (action === 'import-records') {
+    openImportModal(target.dataset.object || '');
+  } else if (action === 'save-view') {
+    openSaveViewModal();
+  } else if (action === 'new-app') {
+    openAppModal(null);
+  } else if (action === 'edit-app') {
+    const app = ((state.setup.appsData && state.setup.appsData.apps) || []).find((item) => item.id === target.dataset.id);
+    if (app) openAppModal(app);
+  } else if (action === 'app-publish' || action === 'app-archive' || action === 'app-clone') {
+    await handleAppAction(action.replace('app-', ''), target.dataset.id);
+  } else if (action === 'refresh-data') {
+    state.setup.dataData = await api('/api/setup/import-jobs');
+    const host = document.getElementById('import-history');
+    if (host) host.innerHTML = importHistoryHtml();
+  } else if (action === 'load-package') {
+    const pkg = ((state.setup.packagesData && state.setup.packagesData.packages) || []).find((item) => item.id === target.dataset.packageId);
+    const form = document.getElementById('package-apply-form');
+    if (pkg && form) {
+      const payload = pkg.package || pkg.payload || pkg;
+      const text = typeof payload === 'string' ? payload : JSON.stringify(payload);
+      form.elements.namedItem('package').value = text;
+      showToast('Package loaded. Dry run or apply it.');
+    }
+  } else if (action === 'run-worker') {
+    await runWorker();
   }
 });
 
@@ -106,11 +144,26 @@ document.addEventListener('input', (event) => {
   }
 });
 
-document.addEventListener('change', (event) => {
+document.addEventListener('change', async (event) => {
   const target = event.target;
 
   if (target.matches('select[name="type"]')) {
     syncFieldConditional(target);
+    return;
+  }
+
+  if (target.matches('[data-tenant-switch]')) {
+    if (target.value && (!state.org || target.value !== state.org.id)) await switchTenant(target.value);
+    return;
+  }
+
+  if (target.matches('[data-app-switch]')) {
+    await openApp(target.value || null);
+    return;
+  }
+
+  if (target.matches('[data-view-select]')) {
+    await loadSavedView(target.value || null);
     return;
   }
 

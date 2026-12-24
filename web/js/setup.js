@@ -9,8 +9,13 @@ function setupTabs(active) {
   const tabs = [
     ['overview', 'Overview', '#/setup'],
     ['objects', 'Object Manager', '#/setup/objects'],
+    ['apps', 'Apps', '#/setup/apps'],
     ['users', 'Users', '#/setup/users'],
     ['security', 'Security & Permissions', '#/setup/security'],
+    ['data', 'Data', '#/setup/data'],
+    ['templates', 'Templates', '#/setup/templates'],
+    ['audit', 'Audit', '#/setup/audit'],
+    ['jobs', 'Jobs', '#/setup/jobs'],
   ];
   return `<nav class="setup-tabs" aria-label="Setup sections">${tabs.map(([key, label, href]) =>
     `<a class="setup-tab ${active === key ? 'active' : ''}" href="${href}">${esc(label)}</a>`).join('')}</nav>`;
@@ -33,8 +38,13 @@ function setupPage({ active, title, desc, actions = '', content }) {
 function setupView(route) {
   const sub = route.sub || 'overview';
   if (sub === 'objects') return setupObjectsView();
+  if (sub === 'apps') return setupAppsView();
   if (sub === 'users') return setupUsersView();
   if (sub === 'security') return setupSecurityView();
+  if (sub === 'data') return setupDataView();
+  if (sub === 'templates') return setupTemplatesView();
+  if (sub === 'audit') return setupAuditView();
+  if (sub === 'jobs') return setupJobsView();
   return setupOverviewView();
 }
 
@@ -338,6 +348,30 @@ async function renderSetupRoute(r, seq) {
     if (seq !== routeSeq) return;
     state.setup.objectsData = data;
     renderApp({ route: r });
+  } else if (sub === 'apps') {
+    const [appsRes, metaRes] = await Promise.all([api('/api/setup/apps'), api('/api/setup/meta')]);
+    if (seq !== routeSeq) return;
+    state.setup.appsData = appsRes;
+    state.setup.appsMeta = metaRes;
+    renderApp({ route: r });
+  } else if (sub === 'data') {
+    await renderSetupData(r, seq);
+  } else if (sub === 'templates') {
+    const res = await api('/api/setup/packages');
+    if (seq !== routeSeq) return;
+    state.setup.packagesData = res;
+    renderApp({ route: r });
+  } else if (sub === 'audit') {
+    const res = await api('/api/setup/audit');
+    if (seq !== routeSeq) return;
+    state.setup.auditData = res;
+    renderApp({ route: r });
+  } else if (sub === 'jobs') {
+    const [jobsRes, mktRes] = await Promise.all([api('/api/setup/jobs'), api('/api/setup/marketing-config').catch(() => null)]);
+    if (seq !== routeSeq) return;
+    state.setup.jobsData = jobsRes;
+    state.setup.mktData = mktRes;
+    renderApp({ route: r });
   } else if (sub === 'users') {
     const [usersRes, metaRes] = await Promise.all([api('/api/setup/users'), api('/api/setup/meta')]);
     if (seq !== routeSeq) return;
@@ -375,6 +409,13 @@ async function renderSetupRoute(r, seq) {
     history.replaceState(null, '', '#/setup');
     await renderSetupRoute({ name: 'setup', sub: 'overview' }, seq);
   }
+}
+
+async function renderSetupData(r, seq) {
+  const res = await api('/api/setup/import-jobs');
+  if (seq !== routeSeq) return;
+  state.setup.dataData = res;
+  renderApp({ route: r });
 }
 
 let subjectSeq = 0;

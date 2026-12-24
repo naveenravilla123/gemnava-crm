@@ -44,7 +44,7 @@ function renderLogin(notice = '') {
           <div class="logo-mark">G</div>
           <div>
             <div class="brand-name">Gemnava CRM</div>
-            <div class="brand-tag">Salesforce-style CRM starter</div>
+            <div class="brand-tag">Multi-tenant CRM platform</div>
           </div>
         </div>
         <div class="login-hero">
@@ -59,7 +59,7 @@ function renderLogin(notice = '') {
       <section class="login-panel">
         <div class="login-card">
           <h2>Welcome back</h2>
-          <p class="lead">Sign in to the Gemnava demo organization.</p>
+          <p class="lead">Sign in to your workspace. Demo users can switch between demo businesses.</p>
           <form id="login-form" class="login-form" data-form="login" autocomplete="on">
             <div id="login-error" class="form-error" ${notice ? '' : 'hidden'}>${esc(notice)}</div>
             <div class="form-field">
@@ -97,8 +97,7 @@ async function handleLogin(form) {
       },
       silent401: true,
     });
-    state.user = data.user;
-    state.org = data.org;
+    applySessionData(data);
     state.loginNotice = '';
     state.objects = [];
     state.list = null;
@@ -125,6 +124,11 @@ async function logout() {
   state.user = null;
   state.org = null;
   state.objects = [];
+  state.tenants = [];
+  state.apps = [];
+  state.activeApp = null;
+  state.appData = null;
+  state.c360 = null;
   state.list = null;
   state.detail = null;
   state.setup = freshSetup();

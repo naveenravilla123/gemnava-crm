@@ -11,7 +11,7 @@ function syncFieldConditional(selectEl) {
   if (form.id === 'field-form') {
     const unique = form.querySelector('[name="unique"]');
     if (unique) {
-      const blocked = type === 'textarea' || type === 'checkbox';
+      const blocked = ['textarea', 'checkbox', 'multipicklist', 'formula', 'autonumber'].includes(type);
       if (blocked) { unique.checked = false; unique.disabled = true; } else { unique.disabled = false; }
     }
   }
@@ -85,6 +85,19 @@ function openNewObjectModal() {
           <p class="help-text">Ends with __c. Letters, numbers, and underscores only. It is generated from the label until you edit it.</p>
         </div>
         <div class="form-field">
+          <label class="form-label" for="obj_name_type">Record name type</label>
+          <select class="input" id="obj_name_type" name="name_field_type">
+            <option value="text">Text name</option>
+            <option value="autonumber">Auto number</option>
+          </select>
+          <p class="help-text">Auto number generates a unique record name on save, e.g. AMC-0001.</p>
+        </div>
+        <div class="form-field">
+          <label class="form-label" for="obj_auto_format">Auto number format</label>
+          <input class="input" id="obj_auto_format" name="auto_number_format" placeholder="AMC-{0000}">
+          <p class="help-text">Only used for auto-number names. Use zeros for the number width.</p>
+        </div>
+        <div class="form-field">
           <label class="form-label" for="obj_owd">Record access (org-wide default)</label>
           <select class="input" id="obj_owd" name="owd">
             <option value="private">Private</option>
@@ -131,6 +144,8 @@ async function handleObjectSubmit(form) {
         description: form.elements.namedItem('description').value,
         owd: form.elements.namedItem('owd').value,
         grant_hierarchy: form.elements.namedItem('grant_hierarchy').checked,
+        name_field_type: form.elements.namedItem('name_field_type').value,
+        auto_number_format: form.elements.namedItem('auto_number_format').value,
       },
     });
     closeModal();
@@ -199,10 +214,35 @@ function openNewFieldModal(preselectedApi, fromFields) {
           <input class="input" id="fld_picklist" name="picklist_values" placeholder="Planning, In Progress, On Hold, Completed">
           <p class="help-text">Separate values with commas.</p>
         </div>
+        <div class="form-field span-2 field-conditional" data-show-for="multipicklist" hidden>
+          <label class="form-label" for="fld_picklist_multi">Picklist values <span class="req">*</span></label>
+          <input class="input" id="fld_picklist_multi" name="picklist_values_multi" placeholder="Email, Phone, SMS">
+          <p class="help-text">Separate values with commas.</p>
+        </div>
         <div class="form-field span-2 field-conditional" data-show-for="lookup" hidden>
           <label class="form-label" for="fld_lookup">Related object <span class="req">*</span></label>
           <select class="input" id="fld_lookup" name="reference_to">${lookupOptions}</select>
-          <p class="help-text">The lookup field will store a record from this object.</p>
+          <p class="help-text">The lookup field stores a record from this object. Only same-business records are allowed.</p>
+        </div>
+        <div class="form-field span-2 field-conditional" data-show-for="master_detail" hidden>
+          <label class="form-label" for="fld_md_lookup">Related object <span class="req">*</span></label>
+          <select class="input" id="fld_md_lookup" name="reference_to_md">${lookupOptions}</select>
+          <p class="help-text">Master-detail records are owned by their parent and are removed when the parent is removed.</p>
+        </div>
+        <div class="form-field span-2 field-conditional" data-show-for="one_to_one" hidden>
+          <label class="form-label" for="fld_o2o_lookup">Related object <span class="req">*</span></label>
+          <select class="input" id="fld_o2o_lookup" name="reference_to_o2o">${lookupOptions}</select>
+          <p class="help-text">Each record can link to one record on the other object.</p>
+        </div>
+        <div class="form-field span-2 field-conditional" data-show-for="formula" hidden>
+          <label class="form-label" for="fld_formula">Formula <span class="req">*</span></label>
+          <input class="input mono" id="fld_formula" name="formula" placeholder="IF(Status = 'Active', 30, 0)">
+          <p class="help-text">Use field API names, IF, AND, OR, NOT, ISBLANK, TODAY, NOW. Formulas run on the server and are read-only.</p>
+        </div>
+        <div class="form-field span-2 field-conditional" data-show-for="autonumber" hidden>
+          <label class="form-label" for="fld_auto_format">Auto number format <span class="req">*</span></label>
+          <input class="input" id="fld_auto_format" name="auto_format" placeholder="TICKET-{0000}">
+          <p class="help-text">Generated once per record on create.</p>
         </div>
       </div>
       <div class="modal-footer">
@@ -239,6 +279,16 @@ async function handleFieldSubmit(form) {
   button.disabled = true;
   button.textContent = 'Creating...';
   try {
+    if (type === 'multipicklist') {
+      payload.picklist_values = String(form.elements.namedItem('picklist_values_multi').value || '')
+        .split(',').map((value) => value.trim()).filter(Boolean);
+    }
+    if (type === 'lookup' || type === 'master_detail' || type === 'one_to_one') {
+      const inputName = type === 'lookup' ? 'reference_to' : (type === 'master_detail' ? 'reference_to_md' : 'reference_to_o2o');
+      payload.reference_to = form.elements.namedItem(inputName).value;
+    }
+    if (type === 'formula') payload.formula = form.elements.namedItem('formula').value;
+    if (type === 'autonumber') payload.auto_format = form.elements.namedItem('auto_format').value;
     const res = await api(`/api/setup/objects/${encodeURIComponent(objectApi)}/fields`, { method: 'POST', body: payload });
     const toast = { message: `Field ${res.field.label} added.` };
     try {

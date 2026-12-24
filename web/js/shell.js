@@ -9,8 +9,11 @@ function parseHash() {
   });
   if (parts[0] === 'o' && parts[1]) return { name: 'list', api: parts[1] };
   if (parts[0] === 'r' && parts[1]) return { name: 'detail', id: parts[1] };
+  if (parts[0] === 'app' && parts[1]) return { name: 'app', api: parts[1] };
+  if (parts[0] === 'c360' && parts[1]) return { name: 'c360', id: parts[1] };
   if (parts[0] === 'setup') {
-    const sub = ['overview', 'objects', 'users', 'security'].includes(parts[1]) ? parts[1] : 'overview';
+    const allowed = ['overview', 'objects', 'apps', 'users', 'security', 'data', 'templates', 'audit', 'jobs'];
+    const sub = allowed.includes(parts[1]) ? parts[1] : 'overview';
     return { name: 'setup', sub };
   }
   return { name: 'home' };
@@ -20,8 +23,11 @@ function pageTitleFor(route, data) {
   if (route.name === 'home') return 'Home';
   if (route.name === 'list') return (data && data.object && data.object.plural_label) || 'Records';
   if (route.name === 'detail') return (data && data.record && data.record.title) || 'Record';
+  if (route.name === 'app') return (data && data.app && data.app.label) || 'App';
+  if (route.name === 'c360') return (data && data.title) || 'Customer 360';
   if (route.name === 'setup') {
-    return { overview: 'Setup', objects: 'Object Manager', users: 'Users', security: 'Security & Permissions' }[route.sub || 'overview'] || 'Setup';
+    return { overview: 'Setup', objects: 'Object Manager', apps: 'Apps', users: 'Users', security: 'Security & Permissions',
+      data: 'Data Import & Export', templates: 'Templates & Metadata', audit: 'Audit Log', jobs: 'Background Jobs' }[route.sub || 'overview'] || 'Setup';
   }
   return 'Gemnava CRM';
 }
@@ -34,18 +40,25 @@ function navLink(obj, activeApi) {
 function sidebarHtml(activeApi) {
   const user = state.user;
   const objects = state.objects || [];
-  const sales = objects.filter((obj) => ['Account', 'Contact', 'Opportunity'].includes(obj.api_name));
-  const service = objects.filter((obj) => obj.api_name === 'Case');
-  const custom = objects.filter((obj) => !['Account', 'Contact', 'Opportunity', 'Case'].includes(obj.api_name));
+  const app = activeAppObject();
   const groups = [];
 
   groups.push(`<div class="nav-group">
     <p class="nav-label">Workspace</p>
     <a class="nav-link ${state.route.name === 'home' ? 'active' : ''}" href="#/home">${icon('home')}<span>Home</span></a>
   </div>`);
-  if (sales.length) groups.push(`<div class="nav-group"><p class="nav-label">Sales</p>${sales.map((obj) => navLink(obj, activeApi)).join('')}</div>`);
-  if (service.length) groups.push(`<div class="nav-group"><p class="nav-label">Service</p>${service.map((obj) => navLink(obj, activeApi)).join('')}</div>`);
-  if (custom.length) groups.push(`<div class="nav-group"><p class="nav-label">Custom objects</p>${custom.map((obj) => navLink(obj, activeApi)).join('')}</div>`);
+  if (app) {
+    const tabs = (app.tabs || []).filter((tab) => tab.object_api);
+    const tabHtml = tabs.map((tab) => `<a class="nav-link ${activeApi === tab.object_api ? 'active' : ''}" href="#/o/${encodeURIComponent(tab.object_api)}">${icon(tab.object_api === 'Account' ? 'account' : (tab.object_api === 'Contact' ? 'contact' : (tab.object_api === 'Case' ? 'case' : 'cube')))}<span>${esc(tab.label)}</span></a>`).join('');
+    groups.push(`<div class="nav-group"><p class="nav-label">${esc(app.label)} app</p>${tabHtml || '<span class="nav-empty">No tabs yet.</span>'}</div>`);
+  } else {
+    const sales = objects.filter((obj) => ['Account', 'Contact', 'Lead', 'Opportunity'].includes(obj.api_name));
+    const service = objects.filter((obj) => obj.api_name === 'Case');
+    const custom = objects.filter((obj) => !['Account', 'Contact', 'Lead', 'Opportunity', 'Case'].includes(obj.api_name));
+    if (sales.length) groups.push(`<div class="nav-group"><p class="nav-label">Sales</p>${sales.map((obj) => navLink(obj, activeApi)).join('')}</div>`);
+    if (service.length) groups.push(`<div class="nav-group"><p class="nav-label">Service</p>${service.map((obj) => navLink(obj, activeApi)).join('')}</div>`);
+    if (custom.length) groups.push(`<div class="nav-group"><p class="nav-label">All objects</p>${custom.map((obj) => navLink(obj, activeApi)).join('')}</div>`);
+  }
   if (user.profile.is_admin) {
     groups.push(`<div class="nav-group">
       <p class="nav-label">Administration</p>
@@ -53,12 +66,24 @@ function sidebarHtml(activeApi) {
     </div>`);
   }
 
+  const tenantOptions = (state.tenants || []).map((tenant) =>
+    `<option value="${attr(tenant.id)}" ${state.org && tenant.id === state.org.id ? 'selected' : ''}>${esc(tenant.name)}</option>`).join('');
+  const appOptions = `<option value="" ${!app ? 'selected' : ''}>All objects</option>` + (state.apps || []).map((item) =>
+    `<option value="${attr(item.api_name)}" ${app && item.api_name === app.api_name ? 'selected' : ''}>${esc(item.label)}</option>`).join('');
+  const brandColor = (state.org && state.org.brand_color) || '#0e7490';
+  const logoText = (state.org && state.org.logo_text) || 'G';
+
   return `<aside class="sidebar" aria-label="Main navigation">
     <div class="sidebar-brand">
-      <div class="logo-mark">G</div>
-      <div><div class="brand-name">Gemnava CRM</div><div class="brand-tag">Sales + Service</div></div>
+      <div class="logo-mark" style="background:${attr(brandColor)}">${esc(logoText)}</div>
+      <div><div class="brand-name">Gemnava CRM</div><div class="brand-tag">${esc((state.org && state.org.name) || 'Workspace')}</div></div>
     </div>
-    <div class="sidebar-org">${icon('account', 'icon-sm')}<span>${esc((state.org && state.org.name) || 'Gemnava Inc.')}</span><small>Org</small></div>
+    <div class="sidebar-switch">
+      <label for="tenant-switch">Business</label>
+      <select id="tenant-switch" class="input input-sm" data-tenant-switch aria-label="Switch business">${tenantOptions}</select>
+      <label for="app-switch">App</label>
+      <select id="app-switch" class="input input-sm" data-app-switch aria-label="Switch app">${appOptions}</select>
+    </div>
     <nav class="sidebar-nav">${groups.join('')}</nav>
     <div class="sidebar-foot">
       <div class="user-card">
@@ -76,6 +101,7 @@ function sidebarHtml(activeApi) {
 function topbarHtml(title) {
   const user = state.user;
   const orgName = (state.org && state.org.name) || 'Gemnava Inc.';
+  const app = activeAppObject();
   return `<header class="topbar">
     <div class="topbar-left">
       <button type="button" class="icon-btn menu-btn" data-action="sidebar-open" aria-label="Open navigation">${icon('menu')}</button>
@@ -84,6 +110,7 @@ function topbarHtml(title) {
       <span class="topbar-page">${esc(title)}</span>
     </div>
     <div class="topbar-right">
+      ${app ? `<a class="btn btn-secondary btn-sm" href="#/app/${encodeURIComponent(app.api_name)}">${icon('layers')} ${esc(app.label)}</a>` : ''}
       <span class="org-chip">${icon('account')} ${esc(orgName)}</span>
       <div class="topbar-user">
         ${avatar(user.name, 'avatar-sm')}
@@ -149,18 +176,32 @@ function homeView(data) {
       <span class="recent-time">${esc(timeAgo(item.updated_at))}</span>
     </a>`).join('')}</div>` : '<div class="empty-inline">No records yet. Create one from any object page.</div>';
 
+  const apps = state.apps || [];
+  const appsHtml = apps.length ? `<section class="home-card card">
+    <div class="card-head">
+      <div><h2 class="card-title">Your apps</h2><p class="card-sub">Open an app to see its tabs. App access is checked by your profile.</p></div>
+    </div>
+    <div class="app-grid">${apps.map((app) => `
+      <a class="app-tile" href="#/app/${encodeURIComponent(app.api_name)}" style="--app-color:${attr(app.color || '#0e7490')}">
+        <span class="app-tile-icon">${icon(app.icon === 'cube' ? 'cube' : (app.icon === 'case' ? 'case' : (app.icon === 'trend' ? 'trend' : 'layers')))}</span>
+        <span class="app-tile-body"><strong>${esc(app.label)}</strong><small>${esc(app.description || `${(app.tabs || []).length} tabs`)}</small></span>
+        ${icon('chevron-right', 'icon-arrow')}
+      </a>`).join('')}</div>
+  </section>` : '';
+
   return `
     <section class="home-hero">
       <div>
         <p class="eyebrow">Overview</p>
         <h1>${esc(greeting())}, ${esc(firstName)}</h1>
-        <p>Here is what is happening across sales and service.</p>
+        <p>Here is what is happening in ${esc(((state.org && state.org.name) || 'your workspace').replace(/\.$/, ''))}.</p>
       </div>
       <div class="hero-chips">
         <span class="hero-chip">${icon('shield')} ${esc(user.profile.name)}</span>
         <span class="hero-chip">${icon('users')} ${esc(user.role.name)}</span>
       </div>
     </section>
+    ${appsHtml}
     ${cardsHtml}
     <div class="home-grid">
       <section class="card home-card">
@@ -187,6 +228,8 @@ function renderApp({ route, data = null, loading = false, error = null }) {
   else if (route.name === 'home') view = homeView(data);
   else if (route.name === 'list') view = listView(route, data);
   else if (route.name === 'detail') view = detailView(route, data);
+  else if (route.name === 'app') view = appView(route, data);
+  else if (route.name === 'c360') view = c360View(data);
   else if (route.name === 'setup') view = setupView(route);
   else view = loadingView();
 
@@ -221,6 +264,8 @@ async function route() {
   state.route = r;
   if (r.name !== 'list') state.list = null;
   if (r.name !== 'detail') state.detail = null;
+  if (r.name !== 'app') state.appData = null;
+  if (r.name !== 'c360') state.c360 = null;
   renderApp({ route: r, loading: true });
 
   try {
@@ -234,9 +279,23 @@ async function route() {
       state.list = { api: r.api, data, search: '' };
       renderApp({ route: r, data });
     } else if (r.name === 'detail') {
-      const data = await api(`/api/records/${encodeURIComponent(r.id)}`);
+      const [data, related] = await Promise.all([
+        api(`/api/records/${encodeURIComponent(r.id)}`),
+        api(`/api/records/${encodeURIComponent(r.id)}/related`).catch(() => ({ related_lists: [] })),
+      ]);
       if (seq !== routeSeq) return;
-      state.detail = { id: r.id, data };
+      state.detail = { id: r.id, data, related };
+      renderApp({ route: r, data });
+    } else if (r.name === 'app') {
+      const data = await api(`/api/apps/${encodeURIComponent(r.api)}`);
+      if (seq !== routeSeq) return;
+      state.activeApp = r.api;
+      state.appData = data;
+      renderApp({ route: r, data });
+    } else if (r.name === 'c360') {
+      const data = await api(`/api/customer-360/${encodeURIComponent(r.id)}`);
+      if (seq !== routeSeq) return;
+      state.c360 = { id: r.id, data, tab: 'overview' };
       renderApp({ route: r, data });
     } else if (r.name === 'setup') {
       await renderSetupRoute(r, seq);

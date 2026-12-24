@@ -1,5 +1,7 @@
 # Gemnava CRM — Build Plan
 
+> **Status (2026-12-23):** Phases 1–6 are implemented on the repository's verified stack (Python standard library + SQLite) with the deviations and gaps listed in [BASELINE.md](BASELINE.md). The stack differs from the Next.js/TypeScript/PostgreSQL/Prisma/Better Auth target in the supplied prompt; no PostgreSQL persistence is claimed. Operations, rollback, backups, handoff, and the permission matrix are in [docs/OPERATIONS.md](docs/OPERATIONS.md). The sections below retain the original plan context.
+
 Gemnava CRM is a Salesforce-style CRM for sales and service. The goal is a metadata-driven platform: objects, fields, users, and access rules are data in the database, not hard-coded screens. This plan separates the working starter in this repository from the work needed for a production service.
 
 The starter in this repository is **Phase 1**. It is a runnable reference implementation of the core ideas: standard objects, custom objects, custom fields, a user model, profiles, permission sets, field-level security, record ownership, org-wide defaults, role hierarchy, and manual sharing.
