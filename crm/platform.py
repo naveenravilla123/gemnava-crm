@@ -290,6 +290,41 @@ def assign_layout(conn, obj, body):
     return {"ok": True}
 
 
+def delete_layout(conn, obj, layout_id):
+    """Delete one layout. Promote another layout when the default is deleted."""
+    row = conn.execute("SELECT * FROM layouts WHERE id = ? AND object_id = ?", (layout_id, obj["id"])).fetchone()
+    if not row:
+        raise ApiError(404, "Layout not found.")
+    count = conn.execute("SELECT COUNT(*) AS n FROM layouts WHERE object_id = ?", (obj["id"],)).fetchone()["n"]
+    if count <= 1:
+        raise ApiError(400, "An object needs at least one layout.")
+    conn.execute("DELETE FROM layout_assignments WHERE layout_id = ?", (layout_id,))
+    conn.execute("DELETE FROM layouts WHERE id = ?", (layout_id,))
+    if row["is_default"]:
+        replacement = conn.execute(
+            "SELECT id FROM layouts WHERE object_id = ? ORDER BY name LIMIT 1", (obj["id"],)
+        ).fetchone()
+        conn.execute("UPDATE layouts SET is_default = 1 WHERE id = ?", (replacement["id"],))
+    return {"ok": True, "deleted": layout_id}
+
+
+def remove_field_from_layouts(conn, object_id, field_api):
+    """Remove a deleted field API name from every layout on an object."""
+    for row in conn.execute("SELECT id, sections FROM layouts WHERE object_id = ?", (object_id,)).fetchall():
+        try:
+            sections = json.loads(row["sections"] or "[]")
+        except ValueError:
+            sections = []
+        changed = False
+        for section in sections:
+            names = section.get("fields") or []
+            if field_api in names:
+                section["fields"] = [name for name in names if name != field_api]
+                changed = True
+        if changed:
+            conn.execute("UPDATE layouts SET sections = ? WHERE id = ?", (json.dumps(sections, ensure_ascii=False), row["id"]))
+
+
 def list_layout_assignments(conn, obj):
     rows = conn.execute(
         """SELECT la.*, l.name AS layout_name, p.name AS profile_name, rt.label AS record_type_label
@@ -542,21 +577,33 @@ def serialize_app(conn, row, objects_by_id=None, include_config=False):
     }
     if include_config:
         item["permissions"] = [
-            {"subject_type": p["subject_type"], "subject_id": p["subject_id"]}
-            for p in conn.execute("SELECT subject_type, subject_id FROM app_permissions WHERE app_id = ?", (row["id"],)).fetchall()
+            {"subject_type": p["subject_type"], "subject_id": p["subject_id"],
+             "can_access": bool(p["can_access"]) if "can_access" in p.keys() else True}
+            for p in conn.execute("SELECT subject_type, subject_id, can_access FROM app_permissions WHERE app_id = ?", (row["id"],)).fetchall()
         ]
     return item
 
 
 def app_visible_to(conn, app_row, user):
+    """Return True when the user can open an app.
+
+    A profile grant with can_access=0 denies access for that profile. A permission
+    set can add access when the profile denies it. When no row exists for the
+    user's profile or permission sets, the app stays visible for older tenants.
+    """
     if meta.is_admin_context(user):
         return True
-    perms = conn.execute("SELECT subject_type, subject_id FROM app_permissions WHERE app_id = ?", (app_row["id"],)).fetchall()
-    if perms:
-        from . import security
-        subjects = set(security._subjects_for_user(conn, user))
-        if not any((p["subject_type"], p["subject_id"]) in subjects for p in perms):
-            return False
+    perms = conn.execute(
+        "SELECT subject_type, subject_id, can_access FROM app_permissions WHERE app_id = ?", (app_row["id"],)
+    ).fetchall()
+    if not perms:
+        return True
+    from . import security
+    subjects = set(security._subjects_for_user(conn, user))
+    explicit = [bool(p["can_access"]) if "can_access" in p.keys() else True
+                for p in perms if (p["subject_type"], p["subject_id"]) in subjects]
+    if explicit:
+        return any(explicit)
     return True
 
 
@@ -578,6 +625,8 @@ def app_tabs_for_user(conn, app_row, user):
             continue
         obj_perm = security.effective_object_permission(conn, user, obj)
         if not obj_perm["can_read"]:
+            continue
+        if not security.effective_tab_visible(conn, user, app_row["id"], obj["id"]):
             continue
         result.append({
             "id": tab["id"], "object_id": tab["object_id"], "object_api": tab["object_api"],
@@ -661,9 +710,12 @@ def _write_app_permissions(conn, app_id, permissions):
         table = "profiles" if subject_type == "profile" else "permission_sets"
         if not conn.execute(f"SELECT 1 FROM {table} WHERE id = ?", (subject_id,)).fetchone():
             raise ApiError(400, "One of the selected app permission subjects does not exist.")
+        can_access = item.get("can_access", True)
+        if not isinstance(can_access, bool):
+            raise ApiError(400, "App permission can_access must be true or false.")
         conn.execute(
-            "INSERT OR IGNORE INTO app_permissions (app_id, subject_type, subject_id) VALUES (?, ?, ?)",
-            (app_id, subject_type, subject_id),
+            "INSERT OR IGNORE INTO app_permissions (app_id, subject_type, subject_id, can_access) VALUES (?, ?, ?, ?)",
+            (app_id, subject_type, subject_id, 1 if can_access else 0),
         )
 
 
@@ -731,8 +783,9 @@ def clone_app(conn, user, app_id, body):
         "SELECT o.api_name AS object_api FROM app_tabs t JOIN objects o ON o.id = t.object_id WHERE t.app_id = ? ORDER BY t.sort_order",
         (app_id,),
     ).fetchall()]
-    perms = [{"subject_type": p["subject_type"], "subject_id": p["subject_id"]} for p in conn.execute(
-        "SELECT subject_type, subject_id FROM app_permissions WHERE app_id = ?", (app_id,)
+    perms = [{"subject_type": p["subject_type"], "subject_id": p["subject_id"],
+              "can_access": bool(p["can_access"])} for p in conn.execute(
+        "SELECT subject_type, subject_id, can_access FROM app_permissions WHERE app_id = ?", (app_id,)
     ).fetchall()]
     name = str((body or {}).get("label") or f"{source['label']} Copy").strip()
     payload = {

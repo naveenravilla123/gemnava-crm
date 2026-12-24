@@ -8,13 +8,22 @@ const PERM_COLUMNS = [
 function setupTabs(active) {
   const tabs = [
     ['overview', 'Overview', '#/setup'],
-    ['objects', 'Object Manager', '#/setup/objects'],
+    ['objects', 'Objects & Fields', '#/setup/objects'],
+    ['relationships', 'Relationships', '#/setup/relationships'],
     ['apps', 'Apps', '#/setup/apps'],
+    ['layouts', 'Page Layouts', '#/setup/layouts'],
     ['users', 'Users', '#/setup/users'],
+    ['profiles', 'Profiles', '#/setup/profiles'],
+    ['permission-sets', 'Permission Sets', '#/setup/permission-sets'],
+    ['roles', 'Roles & Hierarchy', '#/setup/roles'],
+    ['sharing', 'Sharing Rules', '#/setup/sharing'],
+    ['login-history', 'Login History', '#/setup/login-history'],
     ['security', 'Security & Permissions', '#/setup/security'],
+    ['effective-permissions', 'Effective Permissions', '#/setup/effective-permissions'],
+    ['security-settings', 'Security Settings', '#/setup/security-settings'],
     ['data', 'Data', '#/setup/data'],
     ['templates', 'Templates', '#/setup/templates'],
-    ['audit', 'Audit', '#/setup/audit'],
+    ['audit', 'Audit Logs', '#/setup/audit'],
     ['jobs', 'Jobs', '#/setup/jobs'],
   ];
   return `<nav class="setup-tabs" aria-label="Setup sections">${tabs.map(([key, label, href]) =>
@@ -45,6 +54,15 @@ function setupView(route) {
   if (sub === 'templates') return setupTemplatesView();
   if (sub === 'audit') return setupAuditView();
   if (sub === 'jobs') return setupJobsView();
+  if (sub === 'relationships') return setupRelationshipsView();
+  if (sub === 'layouts') return setupLayoutsView();
+  if (sub === 'profiles') return setupProfilesView();
+  if (sub === 'permission-sets') return setupPermissionSetsView();
+  if (sub === 'roles') return setupRolesView();
+  if (sub === 'sharing') return setupSharingView();
+  if (sub === 'login-history') return setupLoginHistoryView();
+  if (sub === 'effective-permissions') return setupEffectivePermissionsView();
+  if (sub === 'security-settings') return setupSecuritySettingsView();
   return setupOverviewView();
 }
 
@@ -116,13 +134,23 @@ function setupObjectsView() {
   if (!data) {
     return setupPage({ active: 'objects', title: 'Object Manager', desc: 'Manage standard and custom objects and their fields.', content: loadingView() });
   }
-  const rows = data.objects.map((obj) => `
-    <tr>
+  const rows = data.objects.map((obj) => {
+    const locked = obj.kind !== 'custom' || obj.is_system;
+    const actions = `
+      <div class="row-actions">
+        <button type="button" class="btn btn-secondary btn-sm" data-action="open-object-fields" data-api="${attr(obj.api_name)}">Fields</button>
+        ${obj.archived ? '' : `<button type="button" class="btn btn-secondary btn-sm" data-action="edit-object" data-api="${attr(obj.api_name)}">Edit</button>`}
+        ${!locked && !obj.archived ? `<button type="button" class="btn btn-secondary btn-sm" data-action="archive-object" data-api="${attr(obj.api_name)}">Archive</button>` : ''}
+        ${obj.archived ? `<button type="button" class="btn btn-secondary btn-sm" data-action="restore-object" data-api="${attr(obj.api_name)}">Restore</button>` : ''}
+        ${!locked && obj.kind === 'custom' ? `<button type="button" class="btn btn-secondary btn-sm" data-action="delete-object" data-api="${attr(obj.api_name)}">${icon('trash')} Delete</button>` : ''}
+      </div>`;
+    return `
+    <tr${obj.archived ? ' style="opacity:0.65"' : ''}>
       <td>
         <div class="object-cell">
           <div class="page-icon">${icon(objectIcon(obj))}</div>
           <div>
-            <span class="object-cell-name">${esc(obj.label)}</span>
+            <span class="object-cell-name">${esc(obj.label)} ${obj.archived ? '<span class="badge badge-gray">Archived</span>' : ''}</span>
             <span class="object-cell-desc">${esc(obj.description || 'No description')}</span>
           </div>
         </div>
@@ -132,14 +160,15 @@ function setupObjectsView() {
       <td>${esc(OWD_LABELS[obj.owd] || obj.owd)}</td>
       <td>${esc(formatNumber(obj.field_count))}</td>
       <td>${esc(formatNumber(obj.record_count))}</td>
-      <td><button type="button" class="btn btn-secondary btn-sm" data-action="open-object-fields" data-api="${attr(obj.api_name)}">Fields</button></td>
-    </tr>`).join('');
+      <td>${actions}</td>
+    </tr>`;
+  }).join('');
 
   const content = `<section class="card">
     <div class="table-wrap">
       <table class="data-table">
         <thead><tr><th>Object</th><th>API name</th><th>Type</th><th>Record access</th><th>Fields</th><th>Records</th><th></th></tr></thead>
-        <tbody>${rows}</tbody>
+        <tbody>${rows || '<tr><td colspan="7" class="muted">No objects yet.</td></tr>'}</tbody>
       </table>
     </div>
   </section>`;
@@ -173,19 +202,26 @@ function setupUsersView() {
         </div>
       </td>
       <td>${esc(user.role.name)}</td>
-      <td>${esc(user.profile.name)}</td>
+      <td>${esc(user.profile.name)}${user.allow_login === false ? ' <span class="badge badge-amber">Login off</span>' : ''}</td>
       <td>
         ${user.permission_sets.length
           ? `<div style="display:flex;gap:6px;flex-wrap:wrap">${user.permission_sets.map((ps) => `<span class="pill pill-gray">${esc(ps.name)}</span>`).join('')}</div>`
           : '<span class="muted">None</span>'}
       </td>
-      <td><button type="button" class="btn btn-secondary btn-sm" data-action="edit-user" data-id="${attr(user.id)}">Edit access</button></td>
+      <td>${user.active ? '<span class="badge badge-teal">Active</span>' : '<span class="badge badge-gray">Inactive</span>'}</td>
+      <td>${user.last_login_at ? esc(formatDateTime(user.last_login_at)) : '<span class="muted">Never</span>'}</td>
+      <td>
+        <div class="row-actions">
+          <button type="button" class="btn btn-secondary btn-sm" data-action="manage-user" data-id="${attr(user.id)}">Edit</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-action="reset-password" data-id="${attr(user.id)}">Reset password</button>
+        </div>
+      </td>
     </tr>`).join('');
 
   const content = `<section class="card">
     <div class="table-wrap">
       <table class="data-table">
-        <thead><tr><th>User</th><th>Role</th><th>Profile</th><th>Permission sets</th><th></th></tr></thead>
+        <thead><tr><th>User</th><th>Role</th><th>Profile</th><th>Permission sets</th><th>Status</th><th>Last login</th><th></th></tr></thead>
         <tbody>${rows}</tbody>
       </table>
     </div>
@@ -327,7 +363,7 @@ function updateSecurityMain() {
 }
 
 async function refreshSetupObjects() {
-  const data = await api('/api/setup/objects');
+  const data = await api('/api/setup/objects?include_archived=1');
   state.setup.objectsData = data;
 }
 
@@ -344,7 +380,7 @@ async function renderSetupRoute(r, seq) {
     state.setup.overview = data;
     renderApp({ route: r });
   } else if (sub === 'objects') {
-    const data = await api('/api/setup/objects');
+    const data = await api('/api/setup/objects?include_archived=1');
     if (seq !== routeSeq) return;
     state.setup.objectsData = data;
     renderApp({ route: r });
@@ -405,6 +441,8 @@ async function renderSetupRoute(r, seq) {
       }
     }
     renderApp({ route: r });
+  } else if (typeof ADMIN_SETUP_ROUTES !== 'undefined' && ADMIN_SETUP_ROUTES.includes(sub)) {
+    await renderSetupAdminRoute(r, sub, seq);
   } else {
     history.replaceState(null, '', '#/setup');
     await renderSetupRoute({ name: 'setup', sub: 'overview' }, seq);

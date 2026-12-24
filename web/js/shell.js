@@ -12,7 +12,9 @@ function parseHash() {
   if (parts[0] === 'app' && parts[1]) return { name: 'app', api: parts[1] };
   if (parts[0] === 'c360' && parts[1]) return { name: 'c360', id: parts[1] };
   if (parts[0] === 'setup') {
-    const allowed = ['overview', 'objects', 'apps', 'users', 'security', 'data', 'templates', 'audit', 'jobs'];
+    const allowed = ['overview', 'objects', 'relationships', 'apps', 'layouts', 'users', 'profiles',
+      'permission-sets', 'roles', 'sharing', 'login-history', 'security', 'effective-permissions',
+      'security-settings', 'data', 'templates', 'audit', 'jobs'];
     const sub = allowed.includes(parts[1]) ? parts[1] : 'overview';
     return { name: 'setup', sub };
   }
@@ -26,8 +28,12 @@ function pageTitleFor(route, data) {
   if (route.name === 'app') return (data && data.app && data.app.label) || 'App';
   if (route.name === 'c360') return (data && data.title) || 'Customer 360';
   if (route.name === 'setup') {
-    return { overview: 'Setup', objects: 'Object Manager', apps: 'Apps', users: 'Users', security: 'Security & Permissions',
-      data: 'Data Import & Export', templates: 'Templates & Metadata', audit: 'Audit Log', jobs: 'Background Jobs' }[route.sub || 'overview'] || 'Setup';
+    return { overview: 'Setup', objects: 'Objects & Fields', relationships: 'Relationships', apps: 'Apps',
+      layouts: 'Page Layouts', users: 'Users', profiles: 'Profiles', 'permission-sets': 'Permission Sets',
+      roles: 'Roles & Hierarchy', sharing: 'Sharing Rules', 'login-history': 'Login History',
+      security: 'Security & Permissions', 'effective-permissions': 'Effective Permissions',
+      'security-settings': 'Security Settings', data: 'Data Import & Export', templates: 'Templates & Metadata',
+      audit: 'Audit Logs', jobs: 'Background Jobs' }[route.sub || 'overview'] || 'Setup';
   }
   return 'Gemnava CRM';
 }

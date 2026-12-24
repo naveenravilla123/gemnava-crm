@@ -37,7 +37,8 @@ def load_user(conn, user_id, org_id=None):
     if not user:
         return None
     memberships = conn.execute(
-        """SELECT m.*, p.name AS profile_name, p.is_admin AS profile_is_admin, r.name AS role_name
+        """SELECT m.*, p.name AS profile_name, p.is_admin AS profile_is_admin, p.allow_login AS profile_allow_login,
+                  r.name AS role_name
            FROM tenant_memberships m
            JOIN profiles p ON p.id = m.profile_id
            LEFT JOIN roles r ON r.id = m.role_id
@@ -73,11 +74,13 @@ def load_user(conn, user_id, org_id=None):
         "role_id": chosen["role_id"],
         "profile_name": chosen["profile_name"],
         "profile_is_admin": chosen["profile_is_admin"],
+        "profile_allow_login": bool(chosen["profile_allow_login"]) if "profile_allow_login" in chosen.keys() else True,
         "role_name": chosen["role_name"] or "",
         "memberships": [
             {"org_id": m["org_id"], "membership_id": m["id"], "profile_id": m["profile_id"],
              "role_id": m["role_id"], "profile_name": m["profile_name"], "role_name": m["role_name"] or "",
-             "active": bool(m["active"]), "profile_is_admin": bool(m["profile_is_admin"])}
+             "active": bool(m["active"]), "profile_is_admin": bool(m["profile_is_admin"]),
+             "profile_allow_login": bool(m["profile_allow_login"]) if "profile_allow_login" in m.keys() else True}
             for m in memberships
         ],
     }
@@ -192,6 +195,34 @@ def effective_field_permissions(conn, user, obj, fields, obj_perm=None):
     return result
 
 
+def effective_tab_visible(conn, user, app_id, object_id):
+    """Return True when a user can see an app tab.
+
+    Profile tab visibility defaults to DEFAULT_ON. HIDDEN always hides the tab.
+    DEFAULT_OFF hides it unless an assigned permission set grants DEFAULT_ON.
+    """
+    if is_admin(user):
+        return True
+    profile_row = conn.execute(
+        "SELECT visibility FROM tab_permissions WHERE subject_type = 'profile' AND subject_id = ? AND app_id = ? AND object_id = ?",
+        (user["profile_id"], app_id, object_id),
+    ).fetchone()
+    profile_visibility = profile_row["visibility"] if profile_row else "DEFAULT_ON"
+    if profile_visibility == "HIDDEN":
+        return False
+    if profile_visibility == "DEFAULT_ON":
+        return True
+    for permission_set_id in assigned_permission_set_ids(conn, user):
+        row = conn.execute(
+            """SELECT visibility FROM tab_permissions
+               WHERE subject_type = 'permission_set' AND subject_id = ? AND app_id = ? AND object_id = ?""",
+            (permission_set_id, app_id, object_id),
+        ).fetchone()
+        if row and row["visibility"] == "DEFAULT_ON":
+            return True
+    return False
+
+
 def role_ancestors(conn, role_id):
     """Return every role above role_id (strict ancestors)."""
     ancestors = set()
@@ -233,7 +264,11 @@ def _sharing_rule_access(conn, user, obj, record):
         if rule["shared_to_user_id"]:
             target_ok = rule["shared_to_user_id"] == user["id"]
         elif rule["shared_to_role_id"]:
-            target_ok = rule["shared_to_role_id"] in user_roles
+            include_subordinates = bool(rule["include_subordinates"]) if "include_subordinates" in rule.keys() else True
+            if include_subordinates:
+                target_ok = rule["shared_to_role_id"] in user_roles
+            else:
+                target_ok = rule["shared_to_role_id"] == user["role_id"]
         if not target_ok:
             continue
         matched = False

@@ -151,7 +151,29 @@ CREATE TABLE IF NOT EXISTS app_permissions (
     app_id TEXT NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
     subject_type TEXT NOT NULL CHECK (subject_type IN ('profile', 'permission_set')),
     subject_id TEXT NOT NULL,
+    can_access INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (app_id, subject_type, subject_id)
+);
+
+CREATE TABLE IF NOT EXISTS tab_permissions (
+    subject_type TEXT NOT NULL CHECK (subject_type IN ('profile', 'permission_set')),
+    subject_id TEXT NOT NULL,
+    app_id TEXT NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
+    object_id TEXT NOT NULL REFERENCES objects(id) ON DELETE CASCADE,
+    visibility TEXT NOT NULL DEFAULT 'DEFAULT_ON' CHECK (visibility IN ('DEFAULT_ON', 'DEFAULT_OFF', 'HIDDEN')),
+    PRIMARY KEY (subject_type, subject_id, app_id, object_id)
+);
+
+CREATE TABLE IF NOT EXISTS login_history (
+    id TEXT PRIMARY KEY,
+    org_id TEXT,
+    user_id TEXT,
+    identifier TEXT NOT NULL DEFAULT '',
+    success INTEGER NOT NULL DEFAULT 0,
+    failure_reason TEXT NOT NULL DEFAULT '',
+    ip_address TEXT NOT NULL DEFAULT '',
+    user_agent TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS list_views (
@@ -283,6 +305,10 @@ EXTRA_COLUMNS = [
     ("fields", "reference_cardinality", "TEXT NOT NULL DEFAULT 'many_to_one'"),
     ("fields", "description", "TEXT NOT NULL DEFAULT ''"),
     ("fields", "readonly", "INTEGER NOT NULL DEFAULT 0"),
+    ("profiles", "allow_login", "INTEGER NOT NULL DEFAULT 1"),
+    ("roles", "description", "TEXT NOT NULL DEFAULT ''"),
+    ("sharing_rules", "include_subordinates", "INTEGER NOT NULL DEFAULT 1"),
+    ("app_permissions", "can_access", "INTEGER NOT NULL DEFAULT 1"),
 ]
 
 EXTRA_INDEXES = """
@@ -296,6 +322,8 @@ CREATE INDEX IF NOT EXISTS idx_history_record ON field_history(record_id, create
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, run_after);
 CREATE INDEX IF NOT EXISTS idx_layouts_object ON layouts(object_id);
 CREATE INDEX IF NOT EXISTS idx_apps_org ON apps(org_id);
+CREATE INDEX IF NOT EXISTS idx_login_history_org_created ON login_history(org_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_tab_permissions_subject ON tab_permissions(subject_type, subject_id);
 """
 
 

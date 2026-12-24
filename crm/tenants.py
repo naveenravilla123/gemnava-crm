@@ -204,6 +204,8 @@ def _add_or_update_member(conn, tenant_id, bootstrap_result, body, now=None):
     roles = {r["id"]: r for r in conn.execute("SELECT * FROM roles WHERE org_id = ?", (tenant_id,)).fetchall()}
     if profile_id not in profiles:
         raise ApiError(400, "Choose a profile in this tenant.")
+    if "allow_login" in profiles[profile_id].keys() and not bool(profiles[profile_id]["allow_login"]):
+        raise ApiError(400, "This profile does not allow sign-in. Choose a profile with login allowed.")
     if role_id not in roles:
         raise ApiError(400, "Choose a role in this tenant.")
     ps_ids = body.get("permission_set_ids") or []
@@ -254,6 +256,8 @@ def _add_or_update_member(conn, tenant_id, bootstrap_result, body, now=None):
                VALUES (?, ?, ?, ?, ?, 1, ?)""",
             (membership_id, user_id, tenant_id, profile_id, role_id, now),
         )
+    conn.execute("UPDATE users SET profile_id = ?, role_id = ? WHERE id = ? AND org_id = ?",
+                 (profile_id, role_id, user_id, tenant_id))
     conn.execute("DELETE FROM membership_permission_sets WHERE membership_id = ?", (membership_id,))
     for ps_id in ps_ids:
         conn.execute(
@@ -335,6 +339,10 @@ def update_member(conn, admin_user, tenant_id, membership_id, body):
             raise ApiError(400, "Choose a profile in this tenant.")
         if not conn.execute("SELECT 1 FROM roles WHERE id = ? AND org_id = ?", (role_id, tenant_id)).fetchone():
             raise ApiError(400, "Choose a role in this tenant.")
+    if active:
+        profile_row = conn.execute("SELECT allow_login FROM profiles WHERE id = ? AND org_id = ?", (profile_id, tenant_id)).fetchone()
+        if profile_row and "allow_login" in profile_row.keys() and not bool(profile_row["allow_login"]):
+            raise ApiError(400, "This profile does not allow sign-in. Choose a profile with login allowed or deactivate the user.")
     # Do not allow the last active admin to be demoted or deactivated.
     admin_count = conn.execute(
         """SELECT COUNT(*) AS n FROM tenant_memberships m JOIN profiles p ON p.id = m.profile_id
@@ -349,6 +357,12 @@ def update_member(conn, admin_user, tenant_id, membership_id, body):
         "UPDATE tenant_memberships SET profile_id = ?, role_id = ?, active = ? WHERE id = ?",
         (profile_id, role_id, 1 if active else 0, membership_id),
     )
+    # Keep legacy home-tenant columns in sync so role/profile delete guards stay correct.
+    if profile_id != row["profile_id"] or role_id != row["role_id"]:
+        conn.execute(
+            "UPDATE users SET profile_id = ?, role_id = ? WHERE id = ? AND org_id = ?",
+            (profile_id, role_id, row["user_id"], tenant_id),
+        )
     if "permission_set_ids" in body:
         ps_ids = body.get("permission_set_ids") or []
         if not isinstance(ps_ids, list):

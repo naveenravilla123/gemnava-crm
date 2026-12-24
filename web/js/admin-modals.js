@@ -23,15 +23,22 @@ function buildObjectFieldsModal(apiName) {
   const data = state.setup.objectsData;
   const obj = data && data.objects.find((item) => item.api_name === apiName);
   if (!obj) return null;
-  const rows = obj.fields.map((field) => `
-    <tr>
-      <td><span class="object-cell-name">${esc(field.label)}</span>${field.is_system ? ' <span class="badge badge-gray">System</span>' : ''}</td>
+  const rows = obj.fields.map((field) => {
+    const isCustom = field.api_name.endsWith('__c') && !field.is_system;
+    return `
+    <tr data-field-row data-system="${field.is_system ? '1' : '0'}" data-readonly="${field.readonly ? '1' : '0'}" data-custom="${isCustom ? '1' : '0'}">
+      <td><span class="object-cell-name">${esc(field.label)}</span>${field.is_system ? ' <span class="badge badge-gray">System</span>' : ''}${field.readonly && !field.is_system ? ' <span class="badge badge-gray">Read-only</span>' : ''}</td>
       <td><code>${esc(field.api_name)}</code></td>
       <td>${esc(field.type_label || FIELD_TYPE_LABELS[field.type] || field.type)}</td>
       <td>${field.required ? '<span class="pill pill-blue">Required</span>' : '<span class="muted">—</span>'}</td>
       <td>${field.unique ? '<span class="pill pill-amber">Unique</span>' : '<span class="muted">—</span>'}</td>
       <td>${field.reference_to ? `<code>${esc(field.reference_to)}</code>` : '<span class="muted">—</span>'}</td>
-    </tr>`).join('');
+      <td>${field.is_system ? '<span class="muted">Locked</span>' : `<div class="row-actions">
+        <button type="button" class="btn btn-secondary btn-sm" data-action="edit-field" data-object="${attr(obj.api_name)}" data-id="${attr(field.id)}">Edit</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-action="delete-field" data-object="${attr(obj.api_name)}" data-id="${attr(field.id)}">Delete</button>
+      </div>`}</td>
+    </tr>`;
+  }).join('');
   return {
     type: 'object-fields',
     size: 'lg',
@@ -42,9 +49,19 @@ function buildObjectFieldsModal(apiName) {
         <span class="badge badge-gray">${esc(OWD_LABELS[obj.owd] || obj.owd)}</span>
         <p>${esc(obj.description || 'No description.')}</p>
       </div>
+      <div class="field-object-bar">
+        <label for="field_filter">Show</label>
+        <select id="field_filter" class="input field-object-select" data-field-filter>
+          <option value="all">All fields</option>
+          <option value="standard">Standard fields</option>
+          <option value="custom">Custom fields</option>
+          <option value="readonly">Read-only / System</option>
+          <option value="editable">Editable</option>
+        </select>
+      </div>
       <div class="table-wrap">
         <table class="data-table compact">
-          <thead><tr><th>Field</th><th>API name</th><th>Type</th><th>Required</th><th>Unique</th><th>Related to</th></tr></thead>
+          <thead><tr><th>Field</th><th>API name</th><th>Type</th><th>Required</th><th>Unique</th><th>Related to</th><th></th></tr></thead>
           <tbody>${rows}</tbody>
         </table>
       </div>

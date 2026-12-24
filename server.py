@@ -118,6 +118,7 @@ def make_handler(api):
                     self._cookie_token(),
                     raw_body=self._raw_body,
                     headers=headers,
+                    remote_addr=self.client_address[0] if self.client_address else None,
                 )
             except ApiError as exc:
                 status, payload, cookie = exc.status, exc.to_dict(), None

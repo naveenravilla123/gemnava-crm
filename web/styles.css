@@ -1321,6 +1321,9 @@ input[type="checkbox"]:disabled { cursor: not-allowed; }
 .import-result { margin-top: 12px; }
 .nav-empty { color: rgba(255,255,255,.55); font-size: 13px; padding: 6px 10px; }
 .topbar-right .btn-sm { white-space: nowrap; }
+.section-title { font-size: 16px; font-weight: 700; letter-spacing: -0.01em; margin: 0 0 4px; }
+.section-sub { font-size: 13px; color: var(--muted); margin: 0 0 10px; line-height: 1.5; }
+.layout-section .checkbox-grid { max-height: 220px; overflow-y: auto; padding-right: 4px; }
 @media (max-width: 760px) {
   .toolbar-right { width: 100%; }
   .app-grid { grid-template-columns: 1fr; }

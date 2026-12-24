@@ -11,6 +11,7 @@ import secrets
 from datetime import datetime
 from urllib.parse import unquote
 
+from . import admin
 from . import audit
 from . import business
 from . import exchange
@@ -50,7 +51,7 @@ class CrmApi:
         self.db_path = db_path
 
     # ------------------------------------------------------------------ entry
-    def handle(self, method, path, query, body, session_token, raw_body=None, headers=None):
+    def handle(self, method, path, query, body, session_token, raw_body=None, headers=None, remote_addr=None):
         conn = _connect(self.db_path)
         try:
             if len(path) > 1 and path.endswith("/"):
@@ -59,7 +60,7 @@ class CrmApi:
             headers = headers or {}
 
             if method == "POST" and path == "/api/login":
-                return self._login(conn, body)
+                return self._login(conn, body, headers, remote_addr)
             if method == "POST" and path == "/api/logout":
                 return self._logout(conn, session_token)
 
@@ -249,22 +250,45 @@ class CrmApi:
             conn.close()
 
     # ------------------------------------------------------------- auth helpers
-    def _login(self, conn, body):
+    def _login(self, conn, body, headers=None, remote_addr=None):
         body = self._require_dict(body)
+        headers = headers or {}
         email = str(body.get("email") or "").strip().lower()
         password = str(body.get("password") or "")
-        row = conn.execute("SELECT * FROM users WHERE lower(email) = ? AND active = 1", (email,)).fetchone()
+        user_agent = headers.get("user-agent") or headers.get("User-Agent") or ""
+        forwarded = headers.get("x-forwarded-for") or headers.get("X-Forwarded-For") or ""
+        ip_address = str(forwarded).split(",")[0].strip() or str(remote_addr or "")
+
+        def fail(reason, user_id=None, org_id=None):
+            admin.record_login(conn, org_id, user_id, email, False, reason, ip_address, user_agent)
+            conn.commit()
+            raise ApiError(401, reason)
+
+        row = conn.execute("SELECT * FROM users WHERE lower(email) = ?", (email,)).fetchone()
         if not row or not verify_password(password, row["password_hash"]):
-            raise ApiError(401, "Incorrect email or password.")
-        user = security.load_user(conn, row["id"], row["org_id"]) or security.load_user(conn, row["id"])
+            fail("Incorrect email or password.")
+        if not bool(row["active"]):
+            fail("This user is inactive.", row["id"], row["org_id"])
+        memberships = conn.execute(
+            """SELECT m.*, p.allow_login FROM tenant_memberships m JOIN profiles p ON p.id = m.profile_id
+               WHERE m.user_id = ? AND m.active = 1 ORDER BY m.created_at, m.id""",
+            (row["id"],),
+        ).fetchall()
+        if not memberships:
+            fail("This user has no active tenant membership.", row["id"], row["org_id"])
+        chosen = next((m for m in memberships if m["org_id"] == row["org_id"]), memberships[0])
+        user = security.load_user(conn, row["id"], chosen["org_id"])
         if not user:
-            raise ApiError(401, "This user has no active tenant membership.")
+            fail("This user has no active tenant membership.", row["id"], row["org_id"])
+        if "allow_login" in chosen.keys() and not bool(chosen["allow_login"]):
+            fail("This profile does not allow sign-in.", row["id"], chosen["org_id"])
         token = secrets.token_urlsafe(32)
         conn.execute("DELETE FROM sessions WHERE expires_at <= ?", (now_iso(),))
         conn.execute(
             "INSERT INTO sessions (token, user_id, expires_at, created_at, active_org_id) VALUES (?, ?, ?, ?, ?)",
             (token, row["id"], iso_from_now(days=SESSION_DAYS), now_iso(), user["org_id"]),
         )
+        admin.record_login(conn, user["org_id"], user["id"], email, True, "", ip_address, user_agent)
         audit.log_event(conn, user["org_id"], user["id"], "auth.login", "User", user["id"], f"{user['name']} signed in")
         conn.commit()
         cookie = f"{COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_DAYS * 86400}"
@@ -295,6 +319,8 @@ class CrmApi:
         user = security.load_user(conn, row["user_id"], row["active_org_id"]) if row["active_org_id"] else security.load_user(conn, row["user_id"])
         if not user:
             raise ApiError(401, "Your tenant membership is not active.")
+        if not user.get("profile_allow_login", True):
+            raise ApiError(401, "This profile does not allow sign-in.")
         return user
 
     def _switch_session_tenant(self, conn, session_token, tenant_id):
@@ -896,6 +922,11 @@ class CrmApi:
         match = re.fullmatch(r"/api/setup/objects/([^/]+)/fields", path)
         if match and method == "POST":
             return 201, self._setup_create_field(conn, user, unquote(match.group(1)), body), None
+        match = re.fullmatch(r"/api/setup/objects/([^/]+)/fields/([^/]+)", path)
+        if match and method == "PATCH":
+            return 200, self._setup_update_field(conn, user, unquote(match.group(1)), unquote(match.group(2)), body), None
+        if match and method == "DELETE":
+            return 200, self._setup_delete_field(conn, user, unquote(match.group(1)), unquote(match.group(2))), None
         match = re.fullmatch(r"/api/setup/objects/([^/]+)/archive", path)
         if match and method == "POST":
             return 200, self._setup_archive_object(conn, user, unquote(match.group(1)), True), None
@@ -905,6 +936,8 @@ class CrmApi:
         match = re.fullmatch(r"/api/setup/objects/([^/]+)", path)
         if match and method == "PATCH":
             return 200, self._setup_update_object(conn, user, unquote(match.group(1)), body), None
+        if match and method == "DELETE":
+            return 200, self._setup_delete_object(conn, user, unquote(match.group(1))), None
         match = re.fullmatch(r"/api/setup/objects/([^/]+)/layouts", path)
         if match:
             api_name = unquote(match.group(1))
@@ -915,6 +948,8 @@ class CrmApi:
         match = re.fullmatch(r"/api/setup/objects/([^/]+)/layouts/([^/]+)", path)
         if match and method == "PUT":
             return 200, self._setup_update_layout(conn, user, unquote(match.group(1)), unquote(match.group(2)), body), None
+        if match and method == "DELETE":
+            return 200, self._setup_delete_layout(conn, user, unquote(match.group(1)), unquote(match.group(2))), None
         match = re.fullmatch(r"/api/setup/objects/([^/]+)/layouts/([^/]+)/assign", path)
         if match and method == "POST":
             return 200, self._setup_assign_layout(conn, user, unquote(match.group(1)), unquote(match.group(2)), body), None
@@ -1008,6 +1043,9 @@ class CrmApi:
         match = re.fullmatch(r"/api/setup/users/([^/]+)/permission-sets", path)
         if match and method == "PUT":
             return 200, self._setup_update_user_permission_sets(conn, user, unquote(match.group(1)), body), None
+        match = re.fullmatch(r"/api/setup/users/([^/]+)/reset-password", path)
+        if match and method == "POST":
+            return 200, self._setup_reset_user_password(conn, user, unquote(match.group(1)), body), None
         match = re.fullmatch(r"/api/setup/users/([^/]+)", path)
         if match and method == "PATCH":
             return 200, self._setup_update_user(conn, user, unquote(match.group(1)), body), None
@@ -1022,20 +1060,75 @@ class CrmApi:
         # Security subjects
         if method == "GET" and path == "/api/setup/security":
             return 200, self._setup_security(conn, user), None
-        if path == "/api/setup/profiles" and method == "POST":
-            return 201, self._setup_create_subject(conn, user, security.SUBJECT_PROFILE, body), None
-        if path == "/api/setup/permission-sets" and method == "POST":
-            return 201, self._setup_create_subject(conn, user, security.SUBJECT_PERMISSION_SET, body), None
+        if path == "/api/setup/profiles":
+            if method == "GET":
+                return 200, admin.profiles_payload(conn, user), None
+            if method == "POST":
+                subject = admin.create_subject(conn, user, security.SUBJECT_PROFILE, body)
+                conn.commit()
+                return 201, {"ok": True, "subject": subject}, None
+        if path == "/api/setup/permission-sets":
+            if method == "GET":
+                return 200, admin.permission_sets_payload(conn, user), None
+            if method == "POST":
+                subject = admin.create_subject(conn, user, security.SUBJECT_PERMISSION_SET, body)
+                conn.commit()
+                return 201, {"ok": True, "subject": subject}, None
         match = re.fullmatch(r"/api/setup/(profiles|permission-sets)/([^/]+)/clone", path)
         if match and method == "POST":
             subject_type = security.SUBJECT_PROFILE if match.group(1) == "profiles" else security.SUBJECT_PERMISSION_SET
-            return 201, self._setup_create_subject(conn, user, subject_type, body, clone_from=unquote(match.group(2))), None
+            subject = admin.create_subject(conn, user, subject_type, body, clone_from=unquote(match.group(2)))
+            conn.commit()
+            return 201, {"ok": True, "subject": subject}, None
         match = re.fullmatch(r"/api/setup/(profiles|permission-sets)/([^/]+)", path)
         if match and method == "PUT":
             subject_type = security.SUBJECT_PROFILE if match.group(1) == "profiles" else security.SUBJECT_PERMISSION_SET
-            return 200, self._setup_update_subject(conn, user, subject_type, unquote(match.group(2)), body), None
+            subject = admin.update_subject(conn, user, subject_type, unquote(match.group(2)), body)
+            conn.commit()
+            return 200, {"ok": True, "subject": subject}, None
+        if match and method == "DELETE":
+            subject_type = security.SUBJECT_PROFILE if match.group(1) == "profiles" else security.SUBJECT_PERMISSION_SET
+            result = admin.delete_subject(conn, user, subject_type, unquote(match.group(2)))
+            conn.commit()
+            return 200, result, None
         if method == "GET" and path == "/api/setup/effective-permissions":
             return 200, self._effective_permissions(conn, user, query), None
+        if method == "GET" and path == "/api/setup/login-history":
+            limit = _int((query.get("limit") or [100])[0], 100, 1, 500)
+            return 200, admin.login_history_payload(conn, user, limit), None
+        if method == "GET" and path == "/api/setup/security-settings":
+            return 200, admin.security_settings_payload(), None
+        if method == "POST" and path == "/api/setup/security/test-email":
+            result = admin.send_test_email(conn, user)
+            conn.commit()
+            return 200, result, None
+
+        # Roles, relationships, and sharing
+        if path == "/api/setup/roles":
+            if method == "GET":
+                return 200, admin.roles_payload(conn, user), None
+            if method == "POST":
+                role = admin.create_role(conn, user, body)
+                conn.commit()
+                return 201, {"ok": True, "role": role}, None
+        match = re.fullmatch(r"/api/setup/roles/([^/]+)", path)
+        if match:
+            role_id = unquote(match.group(1))
+            if method == "PUT":
+                role = admin.update_role(conn, user, role_id, body)
+                conn.commit()
+                return 200, {"ok": True, "role": role}, None
+            if method == "DELETE":
+                result = admin.delete_role(conn, user, role_id)
+                conn.commit()
+                return 200, result, None
+        if path == "/api/setup/relationships":
+            if method == "GET":
+                return 200, admin.list_relationships(conn, user), None
+            if method == "POST":
+                result = admin.create_relationship(conn, user, body)
+                conn.commit()
+                return 201, result, None
         match = re.fullmatch(r"/api/setup/security/([^/]+)/([^/]+)/objects", path)
         if match and method == "PUT":
             return 200, self._setup_save_object_permissions(conn, user, match.group(1), unquote(match.group(2)), body), None
@@ -1398,6 +1491,138 @@ class CrmApi:
         conn.commit()
         return {"ok": True, "field": meta.serialize_field(field)}
 
+    def _setup_update_field(self, conn, user, object_api, field_id, body):
+        obj = self._object_for_user(conn, user, object_api, allow_archived=True)
+        field = conn.execute("SELECT * FROM fields WHERE id = ? AND object_id = ?", (field_id, obj["id"])).fetchone()
+        if not field:
+            raise ApiError(404, "Field not found.")
+        if field["is_system"]:
+            raise ApiError(400, "System fields cannot be changed.")
+        body = self._require_dict(body)
+        ftype = field["type"]
+
+        def flag(key, current):
+            if key not in body:
+                return bool(current)
+            value = body.get(key)
+            if not isinstance(value, bool):
+                raise ApiError(400, f"{key} must be true or false.")
+            return value
+
+        label = self._clean_text(body, "label", "Label", 80) if "label" in body else field["label"]
+        required = flag("required", field["required"])
+        unique_flag = flag("unique", field["unique_flag"])
+        readonly = flag("readonly", field["readonly"])
+        if unique_flag and ftype in meta.UNIQUE_BLOCKED_TYPES:
+            raise ApiError(400, f"{meta.FIELD_TYPES[ftype]} fields cannot be marked unique.")
+        if ftype in meta.READONLY_TYPES:
+            required = False
+            unique_flag = False
+
+        picklist_json = field["picklist_values"]
+        if ftype in ("picklist", "multipicklist") and "picklist_values" in body:
+            raw_values = body.get("picklist_values")
+            if isinstance(raw_values, str):
+                raw_values = raw_values.split(",")
+            if not isinstance(raw_values, list):
+                raise ApiError(400, "Add at least one picklist value.")
+            clean_values, seen = [], set()
+            for value in raw_values:
+                if not isinstance(value, str):
+                    raise ApiError(400, "Picklist values must be text.")
+                cleaned = value.strip()
+                if not cleaned or cleaned.casefold() in seen:
+                    continue
+                if len(cleaned) > 80:
+                    raise ApiError(400, "Picklist values must be 80 characters or fewer.")
+                seen.add(cleaned.casefold())
+                clean_values.append(cleaned)
+            if not clean_values:
+                raise ApiError(400, "Add at least one picklist value.")
+            if len(clean_values) > 100:
+                raise ApiError(400, "A picklist can have at most 100 values.")
+            picklist_json = json.dumps(clean_values, ensure_ascii=False)
+
+        formula = field["formula"]
+        if ftype == "formula" and "formula" in body:
+            formula = str(body.get("formula") or "").strip()
+            try:
+                formulas.validate_formula(formula, {f["api_name"] for f in meta.get_fields(conn, obj["id"])})
+            except formulas.FormulaError as exc:
+                raise ApiError(400, str(exc) if str(exc).endswith(".") else str(exc) + ".")
+        auto_format = field["auto_format"]
+        if ftype == "autonumber" and "auto_format" in body:
+            auto_format = str(body.get("auto_format") or "REC-{0000}").strip()
+            if not re.search(r"\{0+\}", auto_format):
+                raise ApiError(400, "Auto-number format needs a counter like {0000}.")
+
+        delete_rule = field["delete_rule"]
+        if ftype in meta.LOOKUP_TYPES and "delete_rule" in body:
+            delete_rule = str(body.get("delete_rule") or "restrict")
+            if delete_rule not in ("restrict", "cascade", "set_null"):
+                raise ApiError(400, "Delete rule must be restrict, cascade, or set_null.")
+            if ftype == "master_detail" and delete_rule == "set_null":
+                raise ApiError(400, "Master-detail relationships cannot use set_null; the child would have no parent.")
+
+        default_value = field["default_value"]
+        if "default_value" in body:
+            supplied = body.get("default_value")
+            if supplied is None or supplied == "":
+                default_value = None
+            elif isinstance(supplied, (str, int, float, bool)):
+                default_value = str(supplied)
+            else:
+                raise ApiError(400, "Default value must be a simple value.")
+        description = self._clean_text(body, "description", "Description", 500, required=False) if "description" in body else field["description"]
+        conn.execute(
+            """UPDATE fields SET label = ?, required = ?, unique_flag = ?, readonly = ?, default_value = ?,
+                                  picklist_values = ?, formula = ?, auto_format = ?, delete_rule = ?, description = ?
+               WHERE id = ?""",
+            (label, 1 if required else 0, 1 if unique_flag else 0, 1 if readonly else 0, default_value,
+             picklist_json, formula, auto_format, delete_rule, description, field_id),
+        )
+        audit.log_event(conn, user["org_id"], user["id"], "field.update", obj["api_name"], field_id,
+                        f"Updated field {field['api_name']} on {obj['label']}")
+        conn.commit()
+        updated = conn.execute("SELECT * FROM fields WHERE id = ?", (field_id,)).fetchone()
+        return {"ok": True, "field": meta.serialize_field(updated)}
+
+    def _setup_delete_field(self, conn, user, object_api, field_id):
+        obj = self._object_for_user(conn, user, object_api, allow_archived=True)
+        field = conn.execute("SELECT * FROM fields WHERE id = ? AND object_id = ?", (field_id, obj["id"])).fetchone()
+        if not field:
+            raise ApiError(404, "Field not found.")
+        if field["is_system"]:
+            raise ApiError(400, "System fields cannot be deleted.")
+        conn.execute("DELETE FROM fields WHERE id = ?", (field_id,))
+        platform.remove_field_from_layouts(conn, obj["id"], field["api_name"])
+        audit.log_event(conn, user["org_id"], user["id"], "field.delete", obj["api_name"], field_id,
+                        f"Deleted field {field['api_name']} from {obj['label']}")
+        conn.commit()
+        return {"ok": True, "deleted": field_id}
+
+    def _setup_delete_object(self, conn, user, api_name):
+        obj = self._object_for_user(conn, user, api_name, allow_archived=True)
+        if obj["kind"] != "custom" or obj["is_system"]:
+            raise ApiError(400, "Standard objects are protected system definitions and cannot be deleted.")
+        record_count = conn.execute("SELECT COUNT(*) AS n FROM records WHERE object_id = ?", (obj["id"],)).fetchone()["n"]
+        if record_count:
+            raise ApiError(400, f"Delete all {record_count} records before deleting this object.")
+        deps = conn.execute(
+            """SELECT f.api_name AS field_api, o.api_name AS object_api FROM fields f JOIN objects o ON o.id = f.object_id
+               WHERE f.reference_to = ? AND o.org_id = ? AND o.id != ?""",
+            (obj["api_name"], user["org_id"], obj["id"]),
+        ).fetchall()
+        if deps:
+            raise ApiError(400, "Remove these relationships before deleting this object: "
+                            + ", ".join(f"{d['object_api']}.{d['field_api']}" for d in deps) + ".")
+        label = obj["label"]
+        conn.execute("DELETE FROM objects WHERE id = ?", (obj["id"],))
+        audit.log_event(conn, user["org_id"], user["id"], "object.delete", obj["api_name"], obj["id"],
+                        f"Deleted object {label}")
+        conn.commit()
+        return {"ok": True, "deleted": obj["api_name"]}
+
     # ------------------------------------------------------------- layout setup
     def _setup_layouts(self, conn, user, api_name):
         obj = self._object_for_user(conn, user, api_name, allow_archived=True)
@@ -1436,6 +1661,17 @@ class CrmApi:
         conn.commit()
         return {"ok": True, "assignments": platform.list_layout_assignments(conn, obj)}
 
+    def _setup_delete_layout(self, conn, user, api_name, layout_id):
+        obj = self._object_for_user(conn, user, api_name, allow_archived=True)
+        layout = conn.execute("SELECT * FROM layouts WHERE id = ? AND object_id = ?", (layout_id, obj["id"])).fetchone()
+        if not layout:
+            raise ApiError(404, "Layout not found.")
+        result = platform.delete_layout(conn, obj, layout_id)
+        audit.log_event(conn, user["org_id"], user["id"], "layout.delete", obj["api_name"], layout_id,
+                        f"Deleted layout {layout['name']}")
+        conn.commit()
+        return result
+
     def _setup_create_record_type(self, conn, user, api_name, body):
         obj = self._object_for_user(conn, user, api_name)
         rt = platform.create_record_type(conn, obj, self._require_dict(body))
@@ -1463,6 +1699,7 @@ class CrmApi:
             "id": row["id"], "name": row["name"], "rule_type": row["rule_type"], "criteria": row["criteria"],
             "shared_to_role_id": row["shared_to_role_id"], "shared_to_role_name": row["role_name"],
             "shared_to_user_id": row["shared_to_user_id"], "shared_to_user_name": row["user_name"],
+            "include_subordinates": bool(row["include_subordinates"]) if "include_subordinates" in row.keys() else True,
             "access": row["access"], "active": bool(row["active"]), "created_at": row["created_at"],
         } for row in rows]}
 
@@ -1498,12 +1735,16 @@ class CrmApi:
                 raise ApiError(400, str(exc) if str(exc).endswith(".") else str(exc) + ".")
         if conn.execute("SELECT 1 FROM sharing_rules WHERE object_id = ? AND lower(name) = lower(?)", (obj["id"], name)).fetchone():
             raise ApiError(400, f"A sharing rule named {name} already exists on {obj['label']}.")
+        include_subordinates = body.get("include_subordinates", True)
+        if not isinstance(include_subordinates, bool):
+            raise ApiError(400, "include_subordinates must be true or false.")
         rule_id = meta.new_id("sr")
         conn.execute(
             """INSERT INTO sharing_rules (id, org_id, object_id, name, rule_type, criteria, shared_to_role_id,
-                                          shared_to_user_id, access, active, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (rule_id, user["org_id"], obj["id"], name, rule_type, criteria, role_id, user_id, access, 1, now_iso()),
+                                          shared_to_user_id, access, active, include_subordinates, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (rule_id, user["org_id"], obj["id"], name, rule_type, criteria, role_id, user_id, access, 1,
+             1 if include_subordinates else 0, now_iso()),
         )
         audit.log_event(conn, user["org_id"], user["id"], "sharing_rule.create", obj["api_name"], rule_id, f"Created sharing rule {name}")
         conn.commit()
@@ -1523,11 +1764,23 @@ class CrmApi:
 
     def _setup_users(self, conn, user):
         members = tenants.list_members(conn, user["org_id"])
+        last_rows = conn.execute(
+            """SELECT user_id, MAX(created_at) AS last_login_at FROM login_history
+               WHERE org_id = ? AND success = 1 GROUP BY user_id""",
+            (user["org_id"],),
+        ).fetchall()
+        last_logins = {r["user_id"]: r["last_login_at"] for r in last_rows}
+        login_allowed = {
+            r["id"]: bool(r["allow_login"]) if "allow_login" in r.keys() else True
+            for r in conn.execute("SELECT id, allow_login FROM profiles WHERE org_id = ?", (user["org_id"],)).fetchall()
+        }
         users = [{
             "id": m["user_id"], "membership_id": m["membership_id"], "name": m["name"], "email": m["email"],
             "title": m["title"], "active": m["active"], "role": {"id": m["role_id"], "name": m["role_name"]},
             "role_id": m["role_id"], "profile": {"id": m["profile_id"], "name": m["profile_name"], "is_admin": m["is_admin"]},
             "profile_id": m["profile_id"], "permission_sets": m["permission_sets"], "created_at": m["created_at"],
+            "last_login_at": last_logins.get(m["user_id"]),
+            "allow_login": login_allowed.get(m["profile_id"], True),
         } for m in members]
         return {"users": users}
 
@@ -1548,8 +1801,13 @@ class CrmApi:
         if not conn.execute("SELECT 1 FROM roles WHERE id = ? AND org_id = ?", (role_id, user["org_id"])).fetchone():
             raise ApiError(400, "Choose a valid role.")
         profile_id = str(body.get("profile_id") or "")
-        if not conn.execute("SELECT 1 FROM profiles WHERE id = ? AND org_id = ?", (profile_id, user["org_id"])).fetchone():
+        profile_row = conn.execute(
+            "SELECT allow_login FROM profiles WHERE id = ? AND org_id = ?", (profile_id, user["org_id"])
+        ).fetchone()
+        if not profile_row:
             raise ApiError(400, "Choose a valid profile.")
+        if "allow_login" in profile_row.keys() and not bool(profile_row["allow_login"]):
+            raise ApiError(400, "This profile does not allow sign-in. Choose a profile with login allowed.")
         ps_ids = body.get("permission_set_ids") or []
         if not isinstance(ps_ids, list):
             raise ApiError(400, "permission_set_ids must be a list.")
@@ -1626,6 +1884,24 @@ class CrmApi:
         conn.commit()
         target = security.load_user(conn, target_id, user["org_id"])
         return {"ok": True, "user": self._serialize_user(conn, target)}
+
+    def _setup_reset_user_password(self, conn, user, target_id, body):
+        membership = self._membership_for_user(conn, user["org_id"], target_id)
+        if not membership:
+            raise ApiError(404, "User not found.")
+        body = body if isinstance(body, dict) else {}
+        supplied = body.get("password")
+        generated = not bool(supplied)
+        password = str(supplied) if supplied else "gm-" + secrets.token_urlsafe(6)
+        if len(password) < 6:
+            raise ApiError(400, "Password must be at least 6 characters.")
+        target = conn.execute("SELECT name FROM users WHERE id = ?", (target_id,)).fetchone()
+        conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (hash_password(password), target_id))
+        conn.execute("DELETE FROM sessions WHERE user_id = ?", (target_id,))
+        audit.log_event(conn, user["org_id"], user["id"], "user.reset_password", "User", target_id,
+                        f"Reset password for {target['name'] if target else target_id}")
+        conn.commit()
+        return {"ok": True, "temporary_password": password, "generated": generated}
 
     # ------------------------------------------------------- security subjects
     def _subject_or_404(self, conn, subject_type, subject_id, org_id=None):
@@ -1870,12 +2146,52 @@ class CrmApi:
                 if row and any(row[key] for key in security.PERM_KEYS):
                     provenance.append({"subject_type": subject_type, "subject_id": subject_id, "subject_name": subject_name,
                                        **{key: bool(row[key]) for key in security.PERM_KEYS}})
+            obj_fields = meta.get_fields(conn, obj["id"])
+            field_perms = security.effective_field_permissions(conn, target, obj, obj_fields, effective)
+            fields = [{
+                "field_id": field["id"], "api_name": field["api_name"], "label": field["label"],
+                "type": field["type"], "can_read": bool(field_perms[field["id"]]["can_read"]),
+                "can_edit": bool(field_perms[field["id"]]["can_edit"]),
+            } for field in obj_fields]
             objects.append({"object_id": obj["id"], "api_name": obj["api_name"], "label": obj["label"],
-                            "effective": effective, "provenance": provenance})
+                            "effective": effective, "provenance": provenance, "fields": fields})
+        apps = []
+        for app_row in conn.execute(
+            "SELECT * FROM apps WHERE org_id = ? AND status != 'archived' ORDER BY sort_order, label", (user["org_id"],)
+        ).fetchall():
+            can_access = platform.app_visible_to(conn, app_row, target)
+            tabs = []
+            for tab in conn.execute(
+                """SELECT t.object_id, t.label, o.api_name AS object_api FROM app_tabs t
+                   JOIN objects o ON o.id = t.object_id
+                   WHERE t.app_id = ? AND o.archived_at IS NULL ORDER BY t.sort_order, t.label""",
+                (app_row["id"],),
+            ).fetchall():
+                visible = bool(
+                    can_access and security.effective_tab_visible(conn, target, app_row["id"], tab["object_id"])
+                    and security.effective_object_permission(
+                        conn, target, conn.execute("SELECT * FROM objects WHERE id = ?", (tab["object_id"],)).fetchone()
+                    )["can_read"]
+                )
+                tabs.append({"object_id": tab["object_id"], "object_api": tab["object_api"],
+                             "label": tab["label"], "visible": visible})
+            apps.append({
+                "id": app_row["id"], "api_name": app_row["api_name"], "label": app_row["label"],
+                "status": app_row["status"], "can_access": bool(can_access), "tabs": tabs,
+            })
+        last = conn.execute(
+            """SELECT created_at FROM login_history WHERE org_id = ? AND user_id = ? AND success = 1
+               ORDER BY created_at DESC, rowid DESC LIMIT 1""",
+            (user["org_id"], target["id"]),
+        ).fetchone()
         return {
             "user": self._serialize_user(conn, target),
             "profile": {"id": profile["id"], "name": profile["name"]},
+            "role": {"id": target["role_id"], "name": target["role_name"]},
+            "login": {"allowed": bool(target.get("profile_allow_login", True)),
+                      "last_login_at": last["created_at"] if last else None},
             "permission_sets": [{"id": r["id"], "name": r["name"]} for r in ps_rows],
+            "apps": apps,
             "objects": objects,
         }
 

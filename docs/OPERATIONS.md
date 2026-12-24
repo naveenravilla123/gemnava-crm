@@ -23,7 +23,7 @@ python3 -m unittest discover -s tests -v
 
 There is no npm build. Client syntax check: `for f in web/js/*.js; do node --check "$f"; done`.
 
-Local acceptance test: sign in as `admin@gemnava.demo` / `gemnava`, switch between Gemnava Inc. and Harbor Facilities Co., open Setup pages, and run the tests above. All 15 tests pass on 2026-12-23.
+Local acceptance test: sign in as `admin@gemnava.demo` / `gemnava`, switch between Gemnava Inc. and Harbor Facilities Co., open Setup pages, and run the tests above. All 16 tests pass on 2026-12-24.
 
 ## 3. Environment and configuration
 
@@ -35,6 +35,9 @@ Local acceptance test: sign in as `admin@gemnava.demo` / `gemnava`, switch betwe
 | `--host`, `--port`, `--db` | `server.py` flags | Bind to `0.0.0.0` behind a reverse proxy for shared use. |
 | Tenant branding, timezone, locale, currency | `orgs` / Setup | Used by UI and business date math. |
 | Email provider | `orgs.settings.email_provider` | `fake` in local/test. Real adapters are not wired. |
+| SMTP test mail | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_FROM`, `SMTP_SECURE` environment variables | Used by Setup → Security Settings → Send test email. The password never leaves the server or appears in API responses. Restart the server after a change. |
+| Login history | `login_history` table | Stores successful and failed sign-in attempts with identifier, reason, IP address, and user agent. |
+| Profile sign-in | `profiles.allow_login` | Turning sign-in off revokes sessions for that profile and blocks new sign-ins. |
 | Webhook secret | `orgs.settings.webhook_secret` | Generated per tenant. Shown only in Setup → Jobs to admins. |
 | App/webhook config | Convex/other hosts | Not used. |
 
@@ -53,7 +56,7 @@ Never place provider keys or secrets in metadata packages, exports, logs, or sou
 
 1. As a platform admin, provision each business with the provisioning API: name, slug, branding, timezone, locale, currency, installed apps, and first admin email. The operation uses an `idempotency_key` and is repeat-safe. It returns the tenant, membership, app setup, and invitation details.
 2. Configure apps in Setup → Apps. Each app has tabs in order, a landing object, color, icon, and draft/published state. Publishing makes tabs visible without a code deploy.
-3. Customize objects in Setup → Object Manager: fields, layouts (create, clone, assign to profile and record type), record types, validation rules, automations, and sharing rules.
+3. Customize objects in Setup → Objects & Fields and Setup → Relationships. Build Page Layouts with sections, columns, and fields, then assign them to profiles or record types. Add validation rules and automations from the object tools.
 4. Configure users: one profile, optional permission sets, and a role. Deactivate users instead of deleting them.
 5. Move configuration between businesses or environments with Setup → Templates (metadata packages). Packages exclude records, users, passwords, and secrets. Dry run reports conflicts and missing dependencies. Existing tenant overrides are preserved on apply.
 6. Hand the client: business URL, tenant slug, admin account, app list, permission summary, webhook URL and secret (if Marketing), backup location, and the rollback contact.
@@ -71,7 +74,7 @@ Never place provider keys or secrets in metadata packages, exports, logs, or sou
 | Field read/edit | `security.effective_field_permissions` | Edit implies Read. Formula, auto-number, and protected system fields are read-only. Field history only logs visible fields. |
 | Record access | `security.record_access` | Owner, OWD (private/read/edit), manual shares, role hierarchy when enabled, opt-in sharing rules. |
 | Controlled by parent | `security` for master-detail children | Child access follows parent when controlled. |
-| App visibility | `platform.app_visible_to`, `app_tabs_for_user` | App and tab grants are checked on the server. |
+| App visibility | `platform.app_visible_to`, `platform.app_tabs_for_user`, `security.effective_tab_visible` | Profiles can deny an app; permission sets add access. Tab visibility: DEFAULT_ON, DEFAULT_OFF, or HIDDEN. HIDDEN always hides the tab. |
 | Import/export | `exchange.object_capabilities`, per-row services | Protected/read-only columns are skipped on import; denied export fields return 403. |
 | Files | Not implemented | No file store exists. |
 | Search, dashboards, related lists, C360 | shared services filter by object/field/record access | Unreadable rows and fields are omitted. |

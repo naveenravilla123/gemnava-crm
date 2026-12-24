@@ -15,6 +15,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from datetime import date
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
@@ -23,6 +24,7 @@ if ROOT not in sys.path:
 from server import create_server, prepare_database  # noqa: E402
 from crm.database import db_connect, init_db  # noqa: E402
 from crm.auth import hash_password  # noqa: E402
+from crm.business import _add_months  # noqa: E402
 from worker import run_once  # noqa: E402
 
 DEMO_PASSWORD = "gemnava"
@@ -797,7 +799,7 @@ class PlatformTestCase(unittest.TestCase):
         self.assertEqual(maya.post(f"/api/order-items/{pos_item['id']}/ship", {"quantity": 1, "serials": ["RIDGE-9999"]})[0], 400)
         assets = maya.get("/api/objects/Asset")[1]["records"]
         ridge_asset = next(a for a in assets if a["values"]["SerialNumber"] == "RIDGE-0001")
-        self.assertEqual(ridge_asset["values"]["WarrantyEndDate"], "2028-12-23")
+        self.assertEqual(ridge_asset["values"]["WarrantyEndDate"], _add_months(date.today(), 24).isoformat())
         self.assertEqual(ridge_asset["display"]["AccountId"], "Northwind Traders")
         self.assertEqual(ridge_asset["display"]["ProductId"], "Retail POS Terminal")
         # Repeat requests did not duplicate assets.
@@ -1010,6 +1012,240 @@ class PlatformTestCase(unittest.TestCase):
         status, jobs_api = admin.get("/api/setup/jobs")
         self.assertEqual(status, 200)
         self.assertTrue(any(j["id"] == "job_broken" and j["status"] == "failed" for j in jobs_api["jobs"]))
+
+    def test_setup_admin_profiles_roles_relationships_and_security(self):
+        admin, _ = self.login("admin@gemnava.demo")
+        status, profiles = admin.get("/api/setup/profiles")
+        self.assertEqual(status, 200, profiles)
+        sales_profile = next(p for p in profiles["profiles"] if p["name"] == "Sales User")
+        sales_app = next(a for a in profiles["apps"] if a["api_name"] == "Sales")
+        account_tab = next(t for t in sales_app["tabs"] if t["object_api"] == "Account")
+        account_obj = next(o for o in profiles["objects"] if o["api_name"] == "Account")
+
+        status, created = admin.post("/api/setup/profiles", {"name": "Field Tech", "clone_from_id": sales_profile["id"]})
+        self.assertEqual(status, 201, created)
+        tech_profile_id = created["subject"]["id"]
+        self.assertTrue(created["subject"]["allow_login"])
+        self.assertEqual(len(created["subject"]["object_permissions"]), len(sales_profile["object_permissions"]))
+        self.assertEqual(len(created["subject"]["field_permissions"]), len(sales_profile["field_permissions"]))
+
+        status, updated = admin.put(f"/api/setup/profiles/{tech_profile_id}", {
+            "app_permissions": [{"app_id": a["id"], "can_access": a["id"] != sales_app["id"]} for a in profiles["apps"]],
+            "tab_permissions": [{"app_id": sales_app["id"], "object_id": account_tab["object_id"], "visibility": "DEFAULT_OFF"}],
+        })
+        self.assertEqual(status, 200, updated)
+        sales_perm = next(p for p in updated["subject"]["app_permissions"] if p["app_id"] == sales_app["id"])
+        self.assertFalse(sales_perm["can_access"])
+        self.assertEqual(updated["subject"]["tab_permissions"][0]["visibility"], "DEFAULT_OFF")
+
+        status, roles_data = admin.get("/api/setup/roles")
+        self.assertEqual(status, 200, roles_data)
+        sales_role = next(r for r in roles_data["roles"] if r["name"] == "Sales Representative")
+        ceo_role = next(r for r in roles_data["roles"] if r["name"] == "CEO")
+        tech_email = "tech@example.test"
+        status, new_user = admin.post("/api/setup/users", {
+            "name": "Tess Tech", "email": tech_email, "password": "secret1", "role_id": sales_role["id"],
+            "profile_id": tech_profile_id, "permission_set_ids": [],
+        })
+        self.assertEqual(status, 201, new_user)
+        tech_id = new_user["user"]["id"]
+        tech_client = self.client()
+        status, tech_login = tech_client.login(tech_email, "secret1")
+        self.assertEqual(status, 200, tech_login)
+        status, apps = tech_client.get("/api/apps")
+        self.assertEqual(status, 200, apps)
+        self.assertNotIn("Sales", [a["api_name"] for a in apps["apps"]])
+
+        status, ps_created = admin.post("/api/setup/permission-sets", {"name": "App Boost"})
+        self.assertEqual(status, 201, ps_created)
+        ps_id = ps_created["subject"]["id"]
+        status, ps_updated = admin.put(f"/api/setup/permission-sets/{ps_id}", {
+            "app_permissions": [{"app_id": sales_app["id"], "can_access": True}],
+            "tab_permissions": [{"app_id": sales_app["id"], "object_id": account_tab["object_id"], "visibility": "DEFAULT_ON"}],
+            "user_ids": [tech_id],
+        })
+        self.assertEqual(status, 200, ps_updated)
+        self.assertTrue(any(u["id"] == tech_id for u in ps_updated["subject"]["assigned_users"]))
+        status, apps = tech_client.get("/api/apps")
+        sales_result = next(a for a in apps["apps"] if a["api_name"] == "Sales")
+        self.assertTrue(any(tab["object_api"] == "Account" for tab in sales_result["tabs"]))
+
+        # HIDDEN on the profile wins over a permission set tab grant.
+        status, updated = admin.put(f"/api/setup/profiles/{tech_profile_id}", {
+            "tab_permissions": [{"app_id": sales_app["id"], "object_id": account_tab["object_id"], "visibility": "HIDDEN"}],
+        })
+        self.assertEqual(status, 200, updated)
+        status, apps = tech_client.get("/api/apps")
+        sales_result = next(a for a in apps["apps"] if a["api_name"] == "Sales")
+        self.assertFalse(any(tab["object_api"] == "Account" for tab in sales_result["tabs"]))
+
+        # allow_login blocks new sign-in and revokes existing sessions.
+        status, updated = admin.put(f"/api/setup/profiles/{tech_profile_id}", {"allow_login": False})
+        self.assertEqual(status, 200, updated)
+        status, me = tech_client.get("/api/me")
+        self.assertEqual(status, 401, me)
+        status, failed = self.client().login(tech_email, "secret1")
+        self.assertEqual(status, 401, failed)
+        self.assertIn("allow sign-in", failed["error"])
+        status, updated = admin.put(f"/api/setup/profiles/{tech_profile_id}", {"allow_login": True})
+        self.assertEqual(status, 200, updated)
+
+        status, history = admin.get("/api/setup/login-history")
+        self.assertEqual(status, 200, history)
+        self.assertTrue(any(a["identifier"] == tech_email and not a["success"] and "sign-in" in a["failure_reason"]
+                            for a in history["attempts"]))
+
+        status, reset = admin.post(f"/api/setup/users/{tech_id}/reset-password", {})
+        self.assertEqual(status, 200, reset)
+        self.assertTrue(reset["temporary_password"])
+        tech_client = self.client()
+        status, tech_login = tech_client.login(tech_email, reset["temporary_password"])
+        self.assertEqual(status, 200, tech_login)
+
+        status, users = admin.get("/api/setup/users")
+        tech_row = next(u for u in users["users"] if u["id"] == tech_id)
+        self.assertIsNotNone(tech_row["last_login_at"])
+        self.assertTrue(tech_row["allow_login"])
+
+        # Profile and permission set delete guards.
+        status, blocked = admin.delete(f"/api/setup/profiles/{tech_profile_id}")
+        self.assertEqual(status, 400, blocked)
+        status, _ = admin.delete(f"/api/setup/permission-sets/{ps_id}")
+        self.assertEqual(status, 200)
+        status, _ = admin.patch(f"/api/setup/users/{tech_id}", {"profile_id": sales_profile["id"]})
+        self.assertEqual(status, 200)
+        status, _ = admin.delete(f"/api/setup/profiles/{tech_profile_id}")
+        self.assertEqual(status, 200)
+
+        # Roles: create, cycle guard, assign, delete guards.
+        status, role_created = admin.post("/api/setup/roles", {
+            "name": "Support Lead", "description": "Leads support", "parent_id": ceo_role["id"],
+        })
+        self.assertEqual(status, 201, role_created)
+        role_id = role_created["role"]["id"]
+        self.assertEqual(role_created["role"]["description"], "Leads support")
+        status, cycle = admin.put(f"/api/setup/roles/{ceo_role['id']}", {"parent_id": role_id})
+        self.assertEqual(status, 400, cycle)
+        status, moved = admin.put(f"/api/setup/roles/{role_id}", {"name": "Support Manager"})
+        self.assertEqual(status, 200, moved)
+        self.assertEqual(moved["role"]["name"], "Support Manager")
+        status, assigned = admin.patch(f"/api/setup/users/{tech_id}", {"role_id": role_id})
+        self.assertEqual(status, 200, assigned)
+        status, in_use = admin.delete(f"/api/setup/roles/{role_id}")
+        self.assertEqual(status, 400, in_use)
+        status, _ = admin.patch(f"/api/setup/users/{tech_id}", {"role_id": sales_role["id"]})
+        self.assertEqual(status, 200)
+        status, child_role = admin.post("/api/setup/roles", {"name": "Child Role", "parent_id": role_id})
+        self.assertEqual(status, 201, child_role)
+        status, has_child = admin.delete(f"/api/setup/roles/{role_id}")
+        self.assertEqual(status, 400, has_child)
+        status, _ = admin.delete(f"/api/setup/roles/{child_role['role']['id']}")
+        self.assertEqual(status, 200)
+        status, _ = admin.delete(f"/api/setup/roles/{role_id}")
+        self.assertEqual(status, 200)
+
+        # Relationships create real fields and can be edited and deleted.
+        status, rel_created = admin.post("/api/setup/relationships", {
+            "source_object_api": "Project__c", "target_object_api": "Account",
+            "label": "Linked Account", "relationship_type": "lookup",
+        })
+        self.assertEqual(status, 201, rel_created)
+        field = rel_created["field"]
+        self.assertEqual(field["type"], "lookup")
+        self.assertEqual(field["reference_to"], "Account")
+        field_id = field["id"]
+        status, rels = admin.get("/api/setup/relationships")
+        self.assertTrue(any(r["field_id"] == field_id and r["source_object_api"] == "Project__c"
+                            and r["target_label"] == "Account" for r in rels["relationships"]))
+        status, patched = admin.patch(f"/api/setup/objects/Project__c/fields/{field_id}", {
+            "label": "Primary Account", "required": True,
+        })
+        self.assertEqual(status, 200, patched)
+        self.assertEqual(patched["field"]["label"], "Primary Account")
+        self.assertTrue(patched["field"]["required"])
+        status, layouts = admin.get("/api/setup/objects/Project__c/layouts")
+        self.assertTrue(any(field["api_name"] in section["fields"]
+                            for layout in layouts["layouts"] for section in layout["sections"]))
+        status, _ = admin.delete(f"/api/setup/objects/Project__c/fields/{field_id}")
+        self.assertEqual(status, 200)
+        status, layouts = admin.get("/api/setup/objects/Project__c/layouts")
+        self.assertFalse(any(field["api_name"] in section["fields"]
+                             for layout in layouts["layouts"] for section in layout["sections"]))
+
+        status, m2m = admin.post("/api/setup/relationships", {
+            "source_object_api": "Account", "target_object_api": "Contact",
+            "junction_object_api": "Project__c", "label": "Account Contact",
+            "relationship_type": "many_to_many",
+        })
+        self.assertEqual(status, 201, m2m)
+        self.assertEqual(len(m2m["fields"]), 2)
+        self.assertTrue(all(f["type"] == "master_detail" for f in m2m["fields"]))
+        for created_field in m2m["fields"]:
+            status, _ = admin.delete(f"/api/setup/objects/Project__c/fields/{created_field['id']}")
+            self.assertEqual(status, 200)
+
+        # Custom object create/delete and standard object guard.
+        status, obj_created = admin.post("/api/setup/objects", {"label": "Temp Object"})
+        self.assertEqual(status, 201, obj_created)
+        temp_api = obj_created["object"]["api_name"]
+        status, _ = admin.delete(f"/api/setup/objects/{temp_api}")
+        self.assertEqual(status, 200)
+        status, protected = admin.delete("/api/setup/objects/Account")
+        self.assertEqual(status, 400, protected)
+
+        # Page layouts create, update, and delete.
+        status, layouts = admin.get("/api/setup/objects/Account/layouts")
+        default_layout = next(l for l in layouts["layouts"] if l["is_default"])
+        field_apis = [f["api_name"] for f in layouts["fields"]][:2]
+        status, lay_created = admin.post("/api/setup/objects/Account/layouts", {
+            "name": "Compact Account", "clone_from": default_layout["id"],
+        })
+        self.assertEqual(status, 201, lay_created)
+        lay_id = lay_created["layout"]["id"]
+        status, lay_updated = admin.put(f"/api/setup/objects/Account/layouts/{lay_id}", {
+            "name": "Compact Account", "sections": [{"label": "Key", "columns": 2, "fields": field_apis}],
+        })
+        self.assertEqual(status, 200, lay_updated)
+        self.assertEqual(lay_updated["layout"]["sections"][0]["label"], "Key")
+        status, _ = admin.delete(f"/api/setup/objects/Account/layouts/{lay_id}")
+        self.assertEqual(status, 200)
+
+        # Sharing rules keep include_subordinates.
+        status, sr = admin.post("/api/setup/objects/Account/sharing-rules", {
+            "name": "Field Tech Owner Share", "rule_type": "owner", "criteria": sales_role["id"],
+            "shared_to_role_id": ceo_role["id"], "access": "read", "include_subordinates": False,
+        })
+        self.assertEqual(status, 201, sr)
+        self.assertFalse(sr["rule"]["include_subordinates"])
+        status, _ = admin.delete(f"/api/setup/objects/Account/sharing-rules/{sr['rule']['id']}")
+        self.assertEqual(status, 200)
+
+        # Effective permissions show role, login, apps, and field access.
+        status, effective = admin.get(f"/api/setup/effective-permissions?user_id={tech_id}")
+        self.assertEqual(status, 200, effective)
+        self.assertEqual(effective["role"]["id"], sales_role["id"])
+        self.assertTrue(effective["login"]["allowed"])
+        self.assertIsNotNone(effective["login"]["last_login_at"])
+        self.assertTrue(effective["apps"])
+        self.assertTrue(next(o for o in effective["objects"] if o["api_name"] == "Account")["fields"])
+
+        # SMTP settings never expose credentials; test mail needs env config.
+        for key in ("SMTP_HOST", "SMTP_PORT", "SMTP_USERNAME", "SMTP_PASSWORD", "SMTP_FROM", "SMTP_SECURE"):
+            os.environ.pop(key, None)
+        status, settings = admin.get("/api/setup/security-settings")
+        self.assertEqual(status, 200, settings)
+        self.assertFalse(settings["smtp_configured"])
+        self.assertFalse(settings["smtp_password_set"])
+        status, smtp_err = admin.post("/api/setup/security/test-email", {})
+        self.assertEqual(status, 503, smtp_err)
+
+        # Unknown login failures are logged too.
+        status, _ = self.client().login("nobody@example.test", "wrong")
+        self.assertEqual(status, 401)
+        status, history = admin.get("/api/setup/login-history")
+        self.assertTrue(any(a["identifier"] == "nobody@example.test" and not a["success"]
+                            for a in history["attempts"]))
+        self.assertTrue(any(a["identifier"] == tech_email and a["success"] for a in history["attempts"]))
 
     def test_clean_install_upgrade_and_idempotent_seed(self):
         # Clean install twice does not duplicate seed rows or apps.

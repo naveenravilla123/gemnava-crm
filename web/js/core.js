@@ -87,6 +87,22 @@ function freshSetup() {
     auditData: null,
     jobsData: null,
     mktData: null,
+    relationshipsData: null,
+    layoutsData: null,
+    layoutsObjectApi: null,
+    layoutEditorId: null,
+    profilesData: null,
+    profileSelectedId: null,
+    permissionSetsData: null,
+    psSelectedId: null,
+    rolesData: null,
+    roleSelectedId: null,
+    sharingData: null,
+    sharingObjectApi: null,
+    loginHistoryData: null,
+    effectiveData: null,
+    effectiveUserId: null,
+    securitySettingsData: null,
   };
 }
 
